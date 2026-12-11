@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define BOLT_VERSION "0.1.0"
+#define BOLT_VERSION "0.1.1"
 
 typedef enum
 {
