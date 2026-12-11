@@ -252,4 +252,35 @@ assert_eq "$(readlink "$ROOT/current/neovim")" "../packages/neovim/nightly" "neo
 # Verify compilation succeeds even without external -D_GNU_SOURCE flag
 cc -std=c17 -Wall -Wextra -Wpedantic -o "$WORK/bolt-naked" main.c util.c detect.c ingest.c commands.c -larchive
 
+echo "==> 13. Testing 'bolt export' (default freeze, --all, filter, --json, and empty root)"
+EMPTY_ROOT="$TMP/empty-root"
+assert_eq "$("$BOLT" -r "$EMPTY_ROOT" export)" "" "empty root export produces zero lines"
+assert_eq "$("$BOLT" -r "$EMPTY_ROOT" export --json)" "[]" "empty root JSON export produces []"
+
+# Install a second version of odin so we can verify active-only vs --all
+tar -czf "$WORK/odin-linux-amd64-dev-2026-11.tar.gz" -C "$WORK" odinsrc
+"$BOLT" -r "$ROOT" "$WORK/odin-linux-amd64-dev-2026-11.tar.gz"
+"$BOLT" -r "$ROOT" use odin dev-2026.12
+
+assert_eq "$("$BOLT" -r "$ROOT" export odin)" "odin@dev-2026.12" "single-package active export"
+ALL_ODIN="$("$BOLT" -r "$ROOT" export --all odin | tr '\n' ' ')"
+assert_eq "$ALL_ODIN" "odin@dev-2026.11 odin@dev-2026.12 " "--all exports natural-sorted versions"
+
+"$BOLT" -r "$ROOT" export | grep -qx "localtool@dev" || fail "export missing localtool@dev"
+"$BOLT" -r "$ROOT" export | grep -qx "odin@dev-2026.12" || fail "export missing odin@dev-2026.12"
+if "$BOLT" -r "$ROOT" export | grep -qx "odin@dev-2026.11"; then
+	fail "default export should not include inactive version odin@dev-2026.11"
+fi
+
+"$BOLT" -r "$ROOT" export --json | python3 -c '
+import json, sys
+items = {entry["name"]: entry for entry in json.load(sys.stdin)}
+assert items["odin"]["active"] == "dev-2026.12"
+assert items["odin"]["versions"] == ["dev-2026.11", "dev-2026.12"]
+assert items["odin"]["linked_to"] is None
+assert items["localtool"]["active"] == "dev"
+assert items["localtool"]["linked_to"].endswith("/work/local-build")
+assert items["localtool"]["binaries"] == ["localtool"]
+'
+
 echo "ALL TESTS PASSED!"

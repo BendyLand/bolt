@@ -137,6 +137,168 @@ int cmd_list(const bolt_paths_t* paths, const char* filter_pkg)
 	return 0;
 }
 
+static bool read_slot_link_target(
+	const char* pkg_dir,
+	const char* pkg,
+	const char* ver,
+	char* out,
+	size_t out_size
+)
+{
+	char ver_dir[PATH_MAX];
+	if (path_join(ver_dir, sizeof(ver_dir), pkg_dir, ver) < 0) return false;
+	struct stat st;
+	if (lstat(ver_dir, &st) < 0) return false;
+	if (S_ISLNK(st.st_mode)) {
+		ssize_t len = readlink(ver_dir, out, out_size - 1);
+		if (len < 0) return false;
+		out[len] = '\0';
+		return true;
+	}
+	if (S_ISDIR(st.st_mode)) {
+		char bin_path[PATH_MAX];
+		char exe_path[PATH_MAX];
+		if (path_join(bin_path, sizeof(bin_path), ver_dir, "bin") == 0 &&
+			path_join(exe_path, sizeof(exe_path), bin_path, pkg) == 0 &&
+			lstat(exe_path, &st) == 0 && S_ISLNK(st.st_mode)) {
+			ssize_t len = readlink(exe_path, out, out_size - 1);
+			if (len > 0 && out[0] == '/') {
+				out[len] = '\0';
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static void print_json_str(const char* s)
+{
+	putchar('"');
+	for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+		switch (*p) {
+		case '"':  fputs("\\\"", stdout); break;
+		case '\\': fputs("\\\\", stdout); break;
+		case '\b': fputs("\\b", stdout); break;
+		case '\f': fputs("\\f", stdout); break;
+		case '\n': fputs("\\n", stdout); break;
+		case '\r': fputs("\\r", stdout); break;
+		case '\t': fputs("\\t", stdout); break;
+		default:
+			if (*p < 0x20) printf("\\u%04x", (unsigned int)*p);
+			else putchar(*p);
+			break;
+		}
+	}
+	putchar('"');
+}
+
+int cmd_export(const bolt_paths_t* paths, const char* filter_pkg, const export_opts_t* opts)
+{
+	if (filter_pkg && !is_valid_token(filter_pkg)) {
+		fprintf(stderr, "bolt: invalid package name '%s'\n", filter_pkg);
+		return -1;
+	}
+	strlist_t pkgs;
+	strlist_init(&pkgs);
+	if (filter_pkg) {
+		char pkg_dir[PATH_MAX];
+		struct stat st;
+		if (path_join(pkg_dir, sizeof(pkg_dir), paths->packages, filter_pkg) < 0 ||
+			stat(pkg_dir, &st) < 0 || !S_ISDIR(st.st_mode)) {
+			fprintf(stderr, "bolt: package '%s' is not installed\n", filter_pkg);
+			strlist_free(&pkgs);
+			return -1;
+		}
+		strlist_push(&pkgs, filter_pkg);
+	}
+	else {
+		if (list_dir_tokens(paths->packages, &pkgs) < 0) {
+			perror("bolt: export packages");
+			strlist_free(&pkgs);
+			return -1;
+		}
+	}
+	if (!opts->json) {
+		for (size_t i = 0; i < pkgs.count; i++) {
+			const char* pkg = pkgs.items[i];
+			char pkg_dir[PATH_MAX];
+			if (path_join(pkg_dir, sizeof(pkg_dir), paths->packages, pkg) < 0) continue;
+			if (opts->all_versions) {
+				strlist_t vers;
+				strlist_init(&vers);
+				list_dir_tokens(pkg_dir, &vers);
+				for (size_t v = 0; v < vers.count; v++) {
+					printf("%s@%s\n", pkg, vers.items[v]);
+				}
+				strlist_free(&vers);
+			}
+			else {
+				char active_ver[128] = {0};
+				char ver_dir[PATH_MAX];
+				struct stat st;
+				if (read_current_version(paths, pkg, active_ver, sizeof(active_ver)) == 0 &&
+					path_join(ver_dir, sizeof(ver_dir), pkg_dir, active_ver) == 0         &&
+					stat(ver_dir, &st) == 0) {
+					printf("%s@%s\n", pkg, active_ver);
+				}
+			}
+		}
+		strlist_free(&pkgs);
+		return 0;
+	}
+	/* JSON export */
+	if (pkgs.count == 0) {
+		puts("[]");
+		strlist_free(&pkgs);
+		return 0;
+	}
+	puts("[");
+	for (size_t i = 0; i < pkgs.count; i++) {
+		const char* pkg = pkgs.items[i];
+		char pkg_dir[PATH_MAX];
+		if (path_join(pkg_dir, sizeof(pkg_dir), paths->packages, pkg) < 0) continue;
+		char active_ver[128] = {0};
+		char ver_dir[PATH_MAX];
+		struct stat st;
+		bool has_active = (read_current_version(paths, pkg, active_ver, sizeof(active_ver)) == 0 &&
+			path_join(ver_dir, sizeof(ver_dir), pkg_dir, active_ver) == 0                        &&
+			stat(ver_dir, &st) == 0);
+		char link_target[PATH_MAX] = {0};
+		bool is_linked = has_active &&
+			read_slot_link_target(pkg_dir, pkg, active_ver, link_target, sizeof(link_target));
+		strlist_t vers;
+		strlist_t bins;
+		strlist_init(&vers);
+		strlist_init(&bins);
+		list_dir_tokens(pkg_dir, &vers);
+		collect_owned_bins(paths, pkg, &bins);
+		fputs("  {\n    \"name\": ", stdout);
+		print_json_str(pkg);
+		fputs(",\n    \"active\": ", stdout);
+		if (has_active) print_json_str(active_ver);
+		else fputs("null", stdout);
+		fputs(",\n    \"linked_to\": ", stdout);
+		if (is_linked) print_json_str(link_target);
+		else fputs("null", stdout);
+		fputs(",\n    \"versions\": [", stdout);
+		for (size_t v = 0; v < vers.count; v++) {
+			if (v > 0) fputs(", ", stdout);
+			print_json_str(vers.items[v]);
+		}
+		fputs("],\n    \"binaries\": [", stdout);
+		for (size_t b = 0; b < bins.count; b++) {
+			if (b > 0) fputs(", ", stdout);
+			print_json_str(bins.items[b]);
+		}
+		printf("]\n  }%s\n", i + 1 < pkgs.count ? "," : "");
+		strlist_free(&vers);
+		strlist_free(&bins);
+	}
+	puts("]");
+	strlist_free(&pkgs);
+	return 0;
+}
+
 int cmd_info(const bolt_paths_t* paths, const char* pkg)
 {
 	if (!is_valid_token(pkg)) {

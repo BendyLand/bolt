@@ -14,6 +14,7 @@ static void print_usage(FILE* out)
 		"Usage:\n"
 		"  bolt [options] <target> [-n <name>] [-v <ver>] [--link] [-f|--force]\n"
 		"  bolt [options] list [<pkg>]\n"
+		"  bolt [options] export [<pkg>] [-a|--all] [-j|--json]\n"
 		"  bolt [options] use <pkg> <ver> [-f|--force]\n"
 		"  bolt [options] rm <pkg> [<ver>]\n"
 		"  bolt [options] info <pkg>\n\n"
@@ -27,6 +28,8 @@ static void print_usage(FILE* out)
 		"  -v, --version-tag <v> Override inferred package version\n"
 		"  -l, --link            Symlink local build directory/binary instead of copying\n"
 		"  -f, --force           Overwrite existing version slot or binary symlink owner\n"
+		"  -a, --all             Include inactive installed versions in 'bolt export'\n"
+		"  -j, --json            Output structured JSON in 'bolt export'\n"
 		"  -r, --root <dir>      Override bolt root (default: $BOLT_ROOT or ~/.local/share/bolt)\n"
 		"  -h, --help            Show this help message\n"
 		"  -V, --version         Show bolt version\n",
@@ -36,8 +39,9 @@ static void print_usage(FILE* out)
 
 static bool is_reserved_subcommand(const char* arg)
 {
-	return strcmp(arg, "list") == 0 || strcmp(arg, "use") == 0 || strcmp(arg, "rm") == 0 ||
-		strcmp(arg, "info") == 0 || strcmp(arg, "help") == 0 || strcmp(arg, "version") == 0;
+	return strcmp(arg, "list") == 0 || strcmp(arg, "export") == 0 || strcmp(arg, "use") == 0 ||
+		strcmp(arg, "rm") == 0 || strcmp(arg, "info") == 0 || strcmp(arg, "help") == 0 ||
+		strcmp(arg, "version") == 0;
 }
 
 /*
@@ -63,6 +67,7 @@ int main(int argc, char** argv)
 	}
 	const char* root_override = NULL;
 	install_opts_t opts = {0};
+	export_opts_t exp_opts = {0};
 	/* Collect positional arguments while parsing flags in any position */
 	const char* pos[16];
 	int npos = 0;
@@ -113,6 +118,14 @@ int main(int argc, char** argv)
 			opts.force = true;
 			continue;
 		}
+		if (strcmp(a, "-a") == 0 || strcmp(a, "--all") == 0) {
+			exp_opts.all_versions = true;
+			continue;
+		}
+		if (strcmp(a, "-j") == 0 || strcmp(a, "--json") == 0) {
+			exp_opts.json = true;
+			continue;
+		}
 		if (a[0] == '-' && a[1] != '\0') {
 			fprintf(stderr, "bolt: unknown option '%s'\n", a);
 			return 1;
@@ -129,6 +142,11 @@ int main(int argc, char** argv)
 		return 1;
 	}
 	const char* first = pos[0];
+	if ((exp_opts.all_versions || exp_opts.json) &&
+		(should_route_as_target(first) || strcmp(first, "export") != 0)) {
+		fprintf(stderr, "bolt: --all and --json are only supported with 'bolt export'\n");
+		return 1;
+	}
 	/* 1. Target ingestion route */
 	if (should_route_as_target(first)) {
 		if (npos > 1) {
@@ -152,6 +170,13 @@ int main(int argc, char** argv)
 			return 1;
 		}
 		return cmd_list(&paths, npos == 2 ? pos[1] : NULL) == 0 ? 0 : 1;
+	}
+	if (strcmp(first, "export") == 0) {
+		if (npos > 2) {
+			fprintf(stderr, "usage: bolt export [<pkg>] [--all] [--json]\n");
+			return 1;
+		}
+		return cmd_export(&paths, npos == 2 ? pos[1] : NULL, &exp_opts) == 0 ? 0 : 1;
 	}
 	if (strcmp(first, "info") == 0) {
 		if (npos != 2) {

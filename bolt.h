@@ -47,6 +47,12 @@ typedef struct
 	bool force;
 } install_opts_t;
 
+typedef struct
+{
+	bool all_versions;
+	bool json;
+} export_opts_t;
+
 /* util.c */
 void strlist_init(strlist_t* list);
 void strlist_free(strlist_t* list);
@@ -93,6 +99,7 @@ int discover_package_assets(
 int wire_package_links(const bolt_paths_t* paths, const char* pkg, const char* ver, bool force);
 int unwire_package_links(const bolt_paths_t* paths, const char* pkg);
 int cmd_list(const bolt_paths_t* paths, const char* filter_pkg);
+int cmd_export(const bolt_paths_t* paths, const char* filter_pkg, const export_opts_t* opts);
 int cmd_info(const bolt_paths_t* paths, const char* pkg);
 int cmd_use(const bolt_paths_t* paths, const char* pkg, const char* ver, bool force);
 int cmd_rm(const bolt_paths_t* paths, const char* pkg, const char* ver);

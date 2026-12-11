@@ -52,7 +52,7 @@ bolt ./dist/mytool -n mytool -v 1.2.0
 bolt --link ./build -n mytool -v dev
 ```
 
-> **Path disambiguation:** If an argument contains `/` (e.g. `./list`) or exists on disk without colliding with a reserved subcommand (`list`, `use`, `rm`, `info`, `help`, `version`), `bolt` treats it as an install target.
+> **Path disambiguation:** If an argument contains `/` (e.g. `./list`) or exists on disk without colliding with a reserved subcommand (`list`, `export`, `use`, `rm`, `info`, `help`, `version`), `bolt` treats it as an install target.
 
 ### Management Commands
 
@@ -60,6 +60,12 @@ bolt --link ./build -n mytool -v dev
 # List all installed packages, versions (* = active), and exposed binaries
 bolt list
 bolt list nvim
+
+# Export active pkg@ver lines (like 'pip freeze'; silent when empty)
+bolt export
+bolt export > bolt-packages.txt
+bolt export --all    # include inactive installed versions
+bolt export --json   # structured JSON (versions, binaries, --link paths)
 
 # Show active version, physical location, all versions, binaries, and man pages
 bolt info nvim
@@ -82,6 +88,8 @@ bolt rm nvim
 | `-v`, `--version-tag <ver>` | Override inferred package version (defaults to filename version or file `mtime` `YYYY.MM.DD`) |
 | `-l`, `--link` | Symlink a local directory, binary, or script instead of copying |
 | `-f`, `--force` | Overwrite an existing `<pkg>@<ver>` slot or take ownership of a conflicting binary symlink |
+| `-a`, `--all` | Include inactive installed version slots in `bolt export` |
+| `-j`, `--json` | Emit structured JSON array in `bolt export` |
 | `-r`, `--root <dir>` | Override root directory for this invocation |
 | `-h`, `--help` | Show usage help |
 | `-V`, `--version` | Print `bolt` version |
