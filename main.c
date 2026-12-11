@@ -1,0 +1,177 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "bolt.h"
+
+static void print_usage(FILE* out)
+{
+	fprintf(
+		out,
+		"bolt %s - zero-registry binary & archive package manager\n\n"
+		"Usage:\n"
+		"  bolt [options] <target> [-n <name>] [-v <ver>] [--link] [-f|--force]\n"
+		"  bolt [options] list [<pkg>]\n"
+		"  bolt [options] use <pkg> <ver> [-f|--force]\n"
+		"  bolt [options] rm <pkg> [<ver>]\n"
+		"  bolt [options] info <pkg>\n\n"
+		"Targets:\n"
+		"  <archive>     Extract archive via libarchive, strip single root dir, slot & link\n"
+		"  <elf>         Validate ELF executable (reject bare .so), chmod 0755, slot & link\n"
+		"  <script>      Validate #! interpreter header, chmod 0755, slot & link\n"
+		"  <directory>   Copy (or symlink with --link) directory into a version slot\n\n"
+		"Options:\n"
+		"  -n, --name <name>     Override inferred package name\n"
+		"  -v, --version-tag <v> Override inferred package version\n"
+		"  -l, --link            Symlink local build directory/binary instead of copying\n"
+		"  -f, --force           Overwrite existing version slot or binary symlink owner\n"
+		"  -r, --root <dir>      Override bolt root (default: $BOLT_ROOT or ~/.local/share/bolt)\n"
+		"  -h, --help            Show this help message\n"
+		"  -V, --version         Show bolt version\n",
+		BOLT_VERSION
+	);
+}
+
+static bool is_reserved_subcommand(const char* arg)
+{
+	return strcmp(arg, "list") == 0 || strcmp(arg, "use") == 0 || strcmp(arg, "rm") == 0 ||
+		strcmp(arg, "info") == 0 || strcmp(arg, "help") == 0 || strcmp(arg, "version") == 0;
+}
+
+/*
+ * Fast stat() + '/' routing check from idea.md:
+ * 1. If candidate contains '/' (e.g. ./list or ~/Downloads/foo.tar.gz), it is
+ *    unambiguously a filesystem target.
+ * 2. Otherwise, if it does not collide with a reserved subcommand and stat()
+ *    succeeds on disk, treat it directly as an install target.
+ */
+static bool should_route_as_target(const char* arg)
+{
+	if (strchr(arg, '/') != NULL) return true;
+	if (is_reserved_subcommand(arg)) return false;
+	struct stat st;
+	return stat(arg, &st) == 0;
+}
+
+int main(int argc, char** argv)
+{
+	if (argc < 2) {
+		print_usage(stderr);
+		return 1;
+	}
+	const char* root_override = NULL;
+	install_opts_t opts = {0};
+	/* Collect positional arguments while parsing flags in any position */
+	const char* pos[16];
+	int npos = 0;
+	for (int i = 1; i < argc; i++) {
+		const char* a = argv[i];
+		if (strcmp(a, "--") == 0) {
+			for (int j = i + 1; j < argc && npos < 16; j++) pos[npos++] = argv[j];
+			break;
+		}
+		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+			print_usage(stdout);
+			return 0;
+		}
+		if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
+			printf("bolt %s\n", BOLT_VERSION);
+			return 0;
+		}
+		if (strcmp(a, "-r") == 0 || strcmp(a, "--root") == 0) {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "bolt: %s requires a directory argument\n", a);
+				return 1;
+			}
+			root_override = argv[++i];
+			opts.root_override = root_override;
+			continue;
+		}
+		if (strcmp(a, "-n") == 0 || strcmp(a, "--name") == 0) {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "bolt: %s requires a name argument\n", a);
+				return 1;
+			}
+			opts.name_override = argv[++i];
+			continue;
+		}
+		if (strcmp(a, "-v") == 0 || strcmp(a, "--version-tag") == 0) {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "bolt: %s requires a version argument\n", a);
+				return 1;
+			}
+			opts.ver_override = argv[++i];
+			continue;
+		}
+		if (strcmp(a, "-l") == 0 || strcmp(a, "--link") == 0) {
+			opts.link_mode = true;
+			continue;
+		}
+		if (strcmp(a, "-f") == 0 || strcmp(a, "--force") == 0) {
+			opts.force = true;
+			continue;
+		}
+		if (a[0] == '-' && a[1] != '\0') {
+			fprintf(stderr, "bolt: unknown option '%s'\n", a);
+			return 1;
+		}
+		if (npos < 16) pos[npos++] = a;
+	}
+	if (npos == 0) {
+		print_usage(stderr);
+		return 1;
+	}
+	bolt_paths_t paths;
+	if (bolt_init_paths(&paths, root_override) < 0) {
+		fprintf(stderr, "bolt: failed to initialize root paths\n");
+		return 1;
+	}
+	const char* first = pos[0];
+	/* 1. Target ingestion route */
+	if (should_route_as_target(first)) {
+		if (npos > 1) {
+			fprintf(stderr, "bolt: unexpected extra argument '%s'\n", pos[1]);
+			return 1;
+		}
+		return bolt_install(&paths, first, &opts) == 0 ? 0 : 1;
+	}
+	/* 2. Management subcommands */
+	if (strcmp(first, "help") == 0) {
+		print_usage(stdout);
+		return 0;
+	}
+	if (strcmp(first, "version") == 0) {
+		printf("bolt %s\n", BOLT_VERSION);
+		return 0;
+	}
+	if (strcmp(first, "list") == 0) {
+		if (npos > 2) {
+			fprintf(stderr, "usage: bolt list [<pkg>]\n");
+			return 1;
+		}
+		return cmd_list(&paths, npos == 2 ? pos[1] : NULL) == 0 ? 0 : 1;
+	}
+	if (strcmp(first, "info") == 0) {
+		if (npos != 2) {
+			fprintf(stderr, "usage: bolt info <pkg>\n");
+			return 1;
+		}
+		return cmd_info(&paths, pos[1]) == 0 ? 0 : 1;
+	}
+	if (strcmp(first, "use") == 0) {
+		if (npos != 3) {
+			fprintf(stderr, "usage: bolt use <pkg> <ver> [--force]\n");
+			return 1;
+		}
+		return cmd_use(&paths, pos[1], pos[2], opts.force) == 0 ? 0 : 1;
+	}
+	if (strcmp(first, "rm") == 0) {
+		if (npos < 2 || npos > 3) {
+			fprintf(stderr, "usage: bolt rm <pkg> [<ver>]\n");
+			return 1;
+		}
+		return cmd_rm(&paths, pos[1], npos == 3 ? pos[2] : NULL) == 0 ? 0 : 1;
+	}
+	fprintf(stderr, "bolt: target not found or unknown command '%s'\n", first);
+	return 1;
+}
+

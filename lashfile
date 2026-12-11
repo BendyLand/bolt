@@ -1,0 +1,33 @@
+CC="${CC:-cc}"
+CPPFLAGS="${CPPFLAGS:--D_GNU_SOURCE}"
+PKG_CFLAGS="$(pkg-config --cflags libarchive 2>/dev/null || true)"
+CFLAGS="${CFLAGS:--std=c11 -O2 -g -Wall -Wextra -Wpedantic}${PKG_CFLAGS:+ $PKG_CFLAGS}"
+LDLIBS="${LDLIBS:-$(pkg-config --libs libarchive 2>/dev/null || echo -larchive)}"
+BIN="bolt"
+SRCS=(main.c util.c detect.c ingest.c commands.c)
+
+build:
+	set -euo pipefail
+	objs=()
+	need_link=0
+	for src in "${SRCS[@]}"; do
+		obj="${src%.c}.o"
+		objs+=("$obj")
+		if [[ ! -f "$obj" || "$src" -nt "$obj" || bolt.h -nt "$obj" ]]; then
+			echo "$CC $CPPFLAGS $CFLAGS -c -o $obj $src"
+			$CC $CPPFLAGS $CFLAGS -c -o "$obj" "$src"
+			need_link=1
+		fi
+	done
+	if [[ ! -f "$BIN" || "$need_link" -eq 1 ]]; then
+		echo "$CC $CFLAGS -o $BIN ${objs[*]} ${LDFLAGS:-} $LDLIBS"
+		$CC $CFLAGS -o "$BIN" "${objs[@]}" ${LDFLAGS:-} $LDLIBS
+	fi
+
+test:
+	set -euo pipefail
+	lash build
+	./test.sh
+
+clean:
+	rm -f "$BIN" ./*.o
