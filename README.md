@@ -8,12 +8,13 @@ No SQLite database, no JSON manifest, and no wrapper scripts that break `/proc/s
 
 - C11 compiler (`cc`, `clang`, or `gcc`)
 - `libarchive` development headers (`libarchive-dev` / `libarchive`)
-- `lash` (or run the compiler commands in `lashfile`)
 
 ```bash
-lash build
-lash test
+make
+make test
 ```
+
+(Or with `lash`: `lash build && lash test`.)
 
 ## Setup
 
