@@ -1,0 +1,123 @@
+# bolt
+
+`bolt` is a zero-registry local package and binary slotter for Linux. Point it at a downloaded tarball, `.zip`, `.AppImage`, standalone ELF binary, `#!` script, or local build directory—`bolt` detects the format via magic bytes, infers the package name and version, extracts or slots it, and wires executables (and man pages) through a single managed directory on your `$PATH`.
+
+No SQLite database, no JSON manifest, and no wrapper scripts that break `/proc/self/exe` relative runtime lookups.
+
+## Requirements & Build
+
+- C11 compiler (`cc`, `clang`, or `gcc`)
+- `libarchive` development headers (`libarchive-dev` / `libarchive`)
+- `lash` (or run the compiler commands in `lashfile`)
+
+```bash
+lash build
+lash test
+```
+
+## Setup
+
+Add `bolt`'s managed `bin` directory to your `$PATH` once (and optionally `share/man` to `$MANPATH`):
+
+```bash
+export PATH="$HOME/.local/share/bolt/bin:$PATH"
+export MANPATH="$HOME/.local/share/bolt/share/man:${MANPATH:-}"
+```
+
+You can even let `bolt` manage itself:
+
+```bash
+./bolt ./bolt -v 0.1.0
+```
+
+## Usage
+
+File ingestion is the default action—no `install` subcommand needed:
+
+```bash
+# Archives (.tar.gz, .tar.xz, .tar.zst, .zip, .7z, ...)
+bolt ~/Downloads/nvim-linux64-v0.11.0.tar.gz
+bolt ~/Downloads/zig-linux-x86_64-0.14.0.tar.xz
+
+# Standalone ELF binaries, AppImages, and #! scripts (chmod 0755 applied automatically)
+bolt ~/Downloads/jq-linux-amd64
+bolt ~/Downloads/Blender-4.2.0.AppImage
+bolt ./deploy.sh -n deploy -v 1.0.0
+
+# Copy a directory into an immutable version slot
+bolt ./dist/mytool -n mytool -v 1.2.0
+
+# Symlink a local build directory in-place so rebuilds take effect immediately
+bolt --link ./build -n mytool -v dev
+```
+
+> **Path disambiguation:** If an argument contains `/` (e.g. `./list`) or exists on disk without colliding with a reserved subcommand (`list`, `use`, `rm`, `info`, `help`, `version`), `bolt` treats it as an install target.
+
+### Management Commands
+
+```bash
+# List all installed packages, versions (* = active), and exposed binaries
+bolt list
+bolt list nvim
+
+# Show active version, physical location, all versions, binaries, and man pages
+bolt info nvim
+
+# Atomically switch the active version of a package
+bolt use nvim 0.10.4
+
+# Remove a single version (auto-falls back if removing the active version)
+bolt rm nvim 0.10.4
+
+# Remove a package and all of its versions and symlinks
+bolt rm nvim
+```
+
+## Options & Environment
+
+| Option | Description |
+| --- | --- |
+| `-n`, `--name <name>` | Override inferred package name |
+| `-v`, `--version-tag <ver>` | Override inferred package version (defaults to filename version or file `mtime` `YYYY.MM.DD`) |
+| `-l`, `--link` | Symlink a local directory, binary, or script instead of copying |
+| `-f`, `--force` | Overwrite an existing `<pkg>@<ver>` slot or take ownership of a conflicting binary symlink |
+| `-r`, `--root <dir>` | Override root directory for this invocation |
+| `-h`, `--help` | Show usage help |
+| `-V`, `--version` | Print `bolt` version |
+
+**Root resolution order:**
+1. `-r` / `--root <dir>`
+2. `$BOLT_ROOT`
+3. `$XDG_DATA_HOME/bolt`
+4. `~/.local/share/bolt`
+
+## How It Works
+
+### 1. Magic-Byte Classification
+Instead of trusting file extensions, `bolt` inspects `stat()` and the first 64 bytes of the target:
+- **Directory (`S_ISDIR`)**: Scans `bin/` (or top-level executables when no `bin/` directory exists) and copies or `--link`s into a version slot.
+- **ELF (`\x7fELF`)**: Inspects ELF headers and program headers (`PT_INTERP` / `DF_1_PIE` vs `DT_SONAME`) to accept executables and PIEs while rejecting bare `.so` shared libraries and `.o` objects.
+- **Script (`#!`)**: Validates the shebang interpreter path and sets `0755`.
+- **Archive**: Streams extraction via `libarchive` into `packages/.staging-<pid>` on the same filesystem, strips redundant single top-level wrapper folders, filters out internal `libexec/` helpers and `.so` files, checks for binary collisions in `bin/`, and atomically renames into place.
+
+### 2. Two-Hop Symlink Layout
+
+```text
+~/.local/share/bolt/
+├── bin/
+│   └── nvim -> ../current/nvim/bin/nvim
+├── share/
+│   └── man/man1/
+│       └── nvim.1 -> ../../../current/nvim/share/man/man1/nvim.1
+├── current/
+│   └── nvim -> ../packages/nvim/0.11.0
+└── packages/
+    └── nvim/
+        ├── 0.10.4/
+        └── 0.11.0/
+            ├── bin/nvim
+            └── share/nvim/runtime/...
+```
+
+- **Atomic `O(1)` version switching:** Switching versions flips `current/<pkg>` via `renameat2()`. Symlinks inside `bin/` remain untouched unless executables were added or removed between versions.
+- **Relocatable bundle compatibility:** Programs like Neovim, Zig, and Blender locate bundled runtimes via `readlink("/proc/self/exe")`. Because the kernel resolves both symlink hops down to `packages/<pkg>/<ver>/bin/<exe>`, adjacent `lib/` and `share/` directories work natively without wrapper scripts or `LD_LIBRARY_PATH`.
