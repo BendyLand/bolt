@@ -1,10 +1,13 @@
+/* clang-format off */
+#include "bolt.h"
+/* clang-format on */
+
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include "bolt.h"
 
 static int list_dir_tokens(const char* dir_path, strlist_t* out)
 {

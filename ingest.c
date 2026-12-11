@@ -1,3 +1,7 @@
+/* clang-format off */
+#include "bolt.h"
+/* clang-format on */
+
 #include <archive.h>
 #include <archive_entry.h>
 #include <dirent.h>
@@ -8,7 +12,6 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
-#include "bolt.h"
 
 static bool is_safe_archive_relpath(const char* p, const char** cleaned_out)
 {
@@ -130,7 +133,9 @@ static int extract_archive_to_dir(
 			rc = -1;
 			break;
 		}
-		if (!hl && (is_raw || !archive_entry_size_is_set(entry) || archive_entry_size(entry) > 0)) {
+		bool can_have_data = is_raw || archive_entry_filetype(entry) == AE_IFREG;
+		bool has_payload = is_raw || !archive_entry_size_is_set(entry) || archive_entry_size(entry) > 0;
+		if (!hl && can_have_data && has_payload) {
 			const void* buff;
 			size_t size;
 			la_int64_t offset;

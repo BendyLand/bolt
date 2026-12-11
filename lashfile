@@ -1,7 +1,7 @@
 CC="${CC:-cc}"
-CPPFLAGS="${CPPFLAGS:--D_GNU_SOURCE}"
 PKG_CFLAGS="$(pkg-config --cflags libarchive 2>/dev/null || true)"
-CFLAGS="${CFLAGS:--std=c11 -O2 -g -Wall -Wextra -Wpedantic}${PKG_CFLAGS:+ $PKG_CFLAGS}"
+CFLAGS="${CFLAGS:--O2 -g}"
+ALL_CFLAGS="-std=c17 -D_GNU_SOURCE -Wall -Wextra -Wpedantic${PKG_CFLAGS:+ $PKG_CFLAGS} $CFLAGS"
 LDLIBS="${LDLIBS:-$(pkg-config --libs libarchive 2>/dev/null || echo -larchive)}"
 BIN="bolt"
 SRCS=(main.c util.c detect.c ingest.c commands.c)
@@ -14,14 +14,14 @@ build:
 		obj="${src%.c}.o"
 		objs+=("$obj")
 		if [[ ! -f "$obj" || "$src" -nt "$obj" || bolt.h -nt "$obj" ]]; then
-			echo "$CC $CPPFLAGS $CFLAGS -c -o $obj $src"
-			$CC $CPPFLAGS $CFLAGS -c -o "$obj" "$src"
+			echo "$CC $ALL_CFLAGS -c -o $obj $src"
+			$CC $ALL_CFLAGS -c -o "$obj" "$src"
 			need_link=1
 		fi
 	done
 	if [[ ! -f "$BIN" || "$need_link" -eq 1 ]]; then
-		echo "$CC $CFLAGS -o $BIN ${objs[*]} ${LDFLAGS:-} $LDLIBS"
-		$CC $CFLAGS -o "$BIN" "${objs[@]}" ${LDFLAGS:-} $LDLIBS
+		echo "$CC ${LDFLAGS:-} -o $BIN ${objs[*]} $LDLIBS"
+		$CC ${LDFLAGS:-} -o "$BIN" "${objs[@]}" $LDLIBS
 	fi
 
 test:

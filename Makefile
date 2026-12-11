@@ -1,21 +1,26 @@
-CC       ?= cc
-CPPFLAGS ?= -D_GNU_SOURCE
-CFLAGS   ?= -std=c11 -O2 -g -Wall -Wextra -Wpedantic
-LDLIBS   ?= $(shell pkg-config --libs libarchive 2>/dev/null || echo -larchive)
-CFLAGS   += $(shell pkg-config --cflags libarchive 2>/dev/null)
+CC      ?= cc
+PKG_CFG ?= pkg-config
 
-SRCS = main.c util.c detect.c ingest.c commands.c
-OBJS = $(SRCS:.c=.o)
+ARCHIVE_CFLAGS := $(shell $(PKG_CFG) --cflags libarchive 2>/dev/null)
+ARCHIVE_LIBS   := $(shell $(PKG_CFG) --libs libarchive 2>/dev/null || echo -larchive)
+
+CFLAGS     ?= -O2 -g
+ALL_CFLAGS := -std=c17 -D_GNU_SOURCE -Wall -Wextra -Wpedantic $(ARCHIVE_CFLAGS) $(CFLAGS)
+LDFLAGS    ?=
+LDLIBS     := $(ARCHIVE_LIBS)
+
+SRCS := main.c util.c detect.c ingest.c commands.c
+OBJS := $(SRCS:.c=.o)
 
 .PHONY: all clean test
 
 all: bolt
 
 bolt: $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS) $(LDLIBS)
+	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
 %.o: %.c bolt.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 
 test: bolt
 	./test.sh

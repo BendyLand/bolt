@@ -1,3 +1,7 @@
+/* clang-format off */
+#include "bolt.h"
+/* clang-format on */
+
 #include <ctype.h>
 #include <elf.h>
 #include <errno.h>
@@ -8,7 +12,6 @@
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
-#include "bolt.h"
 
 const char* target_kind_str(target_kind_t kind)
 {
@@ -47,10 +50,32 @@ static bool has_shared_lib_name(const char* path)
 	return false;
 }
 
+static bool is_compatible_elf_machine(uint16_t machine)
+{
+#if defined(__x86_64__)
+	return machine == EM_X86_64 || machine == EM_386;
+#elif defined(__i386__)
+	return machine == EM_386;
+#elif defined(__aarch64__)
+	return machine == EM_AARCH64 || machine == EM_ARM;
+#elif defined(__arm__)
+	return machine == EM_ARM;
+#elif defined(__riscv)
+	return machine == EM_RISCV;
+#elif defined(__powerpc64__)
+	return machine == EM_PPC64 || machine == EM_PPC;
+#elif defined(__s390x__)
+	return machine == EM_S390;
+#else
+	(void)machine;
+	return true;
+#endif
+}
+
 /*
  * Validates an ELF file and distinguishes actual executables (ET_EXEC,
  * dynamic PIE with PT_INTERP, static PIE without DT_SONAME) from bare
- * shared libraries (.so), object files (.o), and core dumps.
+ * shared libraries (.so), object files (.o), core dumps, and foreign-arch binaries.
  */
 static int check_elf_executable(int fd, const char* path)
 {
@@ -58,9 +83,15 @@ static int check_elf_executable(int fd, const char* path)
 	unsigned char ident[EI_NIDENT];
 	if (pread(fd, ident, sizeof(ident), 0) != (ssize_t)sizeof(ident)) return 0;
 	if (memcmp(ident, ELFMAG, SELFMAG) != 0) return 0;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+	if (ident[EI_DATA] != ELFDATA2LSB) return 0;
+#elif defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+	if (ident[EI_DATA] != ELFDATA2MSB) return 0;
+#endif
 	if (ident[EI_CLASS] == ELFCLASS64) {
 		Elf64_Ehdr eh;
 		if (pread(fd, &eh, sizeof(eh), 0) != (ssize_t)sizeof(eh)) return 0;
+		if (!is_compatible_elf_machine(eh.e_machine)) return 0;
 		if (eh.e_type == ET_EXEC) return 1;
 		if (eh.e_type != ET_DYN) return 0;
 		/* ET_DYN: either a PIE executable or a shared library */
@@ -102,6 +133,7 @@ static int check_elf_executable(int fd, const char* path)
 	else if (ident[EI_CLASS] == ELFCLASS32) {
 		Elf32_Ehdr eh;
 		if (pread(fd, &eh, sizeof(eh), 0) != (ssize_t)sizeof(eh)) return 0;
+		if (!is_compatible_elf_machine(eh.e_machine)) return 0;
 		if (eh.e_type == ET_EXEC) return 1;
 		if (eh.e_type != ET_DYN) return 0;
 		if (eh.e_phnum == 0 || eh.e_phentsize < sizeof(Elf32_Phdr) || eh.e_phnum > 1024) return 0;
@@ -164,7 +196,7 @@ int classify_target(const char* path, const struct stat* st, target_kind_t* out_
 		if (!ok) {
 			fprintf(
 				stderr,
-				"bolt: refusing to install shared library or non-executable ELF: %s\n",
+				"bolt: refusing to install incompatible, shared-library, or non-executable ELF: %s\n",
 				path
 			);
 			return -1;
@@ -302,6 +334,76 @@ static bool parse_version_token(const char* tok, char* out_ver, size_t out_size)
 	return true;
 }
 
+static bool is_digits_in_range(const char* s, size_t exact_len, int min_val, int max_val)
+{
+	int val = 0;
+	size_t n = 0;
+	for (const char* p = s; *p; p++) {
+		if (!isdigit((unsigned char)*p)) return false;
+		val = val * 10 + (*p - '0');
+		n++;
+	}
+	return n == exact_len && val >= min_val && val <= max_val;
+}
+
+static bool is_channel_token(const char* tok)
+{
+	return strcasecmp(tok, "dev") == 0 || strcasecmp(tok, "nightly") == 0 ||
+		strcasecmp(tok, "canary") == 0;
+}
+
+static size_t try_consume_version(
+	char* const* tokens,
+	size_t ntok,
+	size_t idx,
+	bool allow_channel,
+	char* ver_out,
+	size_t ver_size
+)
+{
+	const char* tok = tokens[idx];
+	/* 1. YYYY-MM or YYYY-MM-DD split across '-' or '_' */
+	if (is_digits_in_range(tok, 4, 1970, 2099) && idx + 1 < ntok &&
+		is_digits_in_range(tokens[idx + 1], 2, 1, 12)) {
+		if (idx + 2 < ntok && is_digits_in_range(tokens[idx + 2], 2, 1, 31)) {
+			if (snprintf(ver_out, ver_size, "%s.%s.%s", tok, tokens[idx + 1],
+				tokens[idx + 2]) >= (int)ver_size) {
+				return 0;
+			}
+			return 3;
+		}
+		if (snprintf(ver_out, ver_size, "%s.%s", tok, tokens[idx + 1]) >= (int)ver_size) return 0;
+		return 2;
+	}
+	/* 2. Leading channel tag like "dev-2026-12", "nightly-20261211", or bare "nightly" */
+	if (allow_channel && is_channel_token(tok)) {
+		if (idx + 1 < ntok) {
+			char sub[128];
+			size_t sub_n = try_consume_version(tokens, ntok, idx + 1, false, sub, sizeof(sub));
+			if (sub_n > 0) {
+				if (snprintf(ver_out, ver_size, "%s-%s", tok, sub) >= (int)ver_size) return 0;
+				return 1 + sub_n;
+			}
+		}
+		if (snprintf(ver_out, ver_size, "%s", tok) >= (int)ver_size) return 0;
+		return 1;
+	}
+	/* 3. Standard semver / v-prefixed / 8-digit date token (+ optional -rc1 / -beta.2) */
+	char parsed_v[128];
+	if (parse_version_token(tok, parsed_v, sizeof(parsed_v))) {
+		if (idx + 1 < ntok && is_prerelease_token(tokens[idx + 1])) {
+			if (snprintf(ver_out, ver_size, "%s-%s", parsed_v,
+				tokens[idx + 1]) >= (int)ver_size) {
+				return 0;
+			}
+			return 2;
+		}
+		if (snprintf(ver_out, ver_size, "%s", parsed_v) >= (int)ver_size) return 0;
+		return 1;
+	}
+	return 0;
+}
+
 int infer_name_version(
 	const char* target_path,
 	const struct stat* st,
@@ -330,48 +432,50 @@ int infer_name_version(
 	char stem[PATH_MAX];
 	if (snprintf(stem, sizeof(stem), "%s", base) >= (int)sizeof(stem)) return -1;
 	strip_known_suffix(stem);
-	/* Tokenize on '-' and '_', recording original separators while filtering "x86_64" etc. */
-	char* tokens[64];
-	char seps[64];
-	size_t ntok = 0;
+	/* Tokenize on '-' and '_', recording original separators */
+	char* raw_tokens[64];
+	char raw_seps[64];
+	size_t nraw = 0;
 	char* p = stem;
 	char prev_sep = '\0';
-	while (*p && ntok < 64) {
+	while (*p && nraw < 64) {
 		while (*p == '-' || *p == '_') {
 			prev_sep = *p;
 			*p++ = '\0';
 		}
 		if (!*p) break;
-		seps[ntok] = prev_sep;
-		tokens[ntok++] = p;
+		raw_seps[nraw] = prev_sep;
+		raw_tokens[nraw++] = p;
 		while (*p && *p != '-' && *p != '_') p++;
+	}
+	/* Strip OS/arch tokens upfront (never dropping token 0) so e.g. nightly-linux64-2026-12 joins */
+	char* tokens[64];
+	char seps[64];
+	size_t ntok = 0;
+	for (size_t i = 0; i < nraw; i++) {
+		if (i > 0 && is_os_arch_token(raw_tokens[i])) continue;
+		tokens[ntok] = raw_tokens[i];
+		seps[ntok] = raw_seps[i];
+		ntok++;
 	}
 	char name_acc[256] = {0};
 	char ver_acc[128] = {0};
 	bool found_ver = false;
 	for (size_t i = 0; i < ntok; i++) {
-		const char* tok = tokens[i];
-		/* Never drop the very first token as OS/arch if nothing else is in name */
-		if ((name_acc[0] != '\0' || i > 0) && is_os_arch_token(tok)) continue;
-		char parsed_v[128];
-		if (!found_ver && name_acc[0] != '\0' &&
-			parse_version_token(tok, parsed_v, sizeof(parsed_v))) {
-			snprintf(ver_acc, sizeof(ver_acc), "%s", parsed_v);
-			found_ver = true;
-			/* Attach immediate prerelease suffix like "-rc1" or "-beta.2" */
-			if (i + 1 < ntok && is_prerelease_token(tokens[i + 1])) {
-				size_t cur = strlen(ver_acc);
-				snprintf(ver_acc + cur, sizeof(ver_acc) - cur, "-%s", tokens[i + 1]);
-				i++;
+		if (!found_ver && name_acc[0] != '\0') {
+			size_t consumed = try_consume_version(tokens, ntok, i, true, ver_acc, sizeof(ver_acc));
+			if (consumed > 0) {
+				found_ver = true;
+				i += consumed - 1;
+				continue;
 			}
-			continue;
 		}
 		if (!found_ver) {
 			size_t cur = strlen(name_acc);
 			if (cur > 0 && cur + 1 < sizeof(name_acc)) {
 				name_acc[cur++] = seps[i] ? seps[i] : '-';
 			}
-			snprintf(name_acc + cur, sizeof(name_acc) - cur, "%s", tok);
+			snprintf(name_acc + cur, sizeof(name_acc) - cur, "%s", tokens[i]);
 		}
 	}
 	if (name_acc[0] == '\0') {

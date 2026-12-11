@@ -1,7 +1,10 @@
+/* clang-format off */
+#include "bolt.h"
+/* clang-format on */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "bolt.h"
 
 static void print_usage(FILE* out)
 {

@@ -212,4 +212,44 @@ ln -s ../lib/ziptool.sh "$WORK/zippkg/bin/ziptool"
 "$BOLT" -r "$ROOT" "$WORK/ziptool-2.0.0.zip"
 assert_eq "$("$ROOT/bin/ziptool")" "zip-symlink-ok" ".zip symlink target chmod 0755"
 
+echo "==> 11. Testing foreign-arch / wrong-endian ELF rejection"
+python3 - "$WORK/zig-linux-x86_64-0.14.0" "$WORK/foreign-arch-bin" "$WORK/foreign-endian-bin" << 'PY'
+import shutil, sys
+src, dst_arch, dst_end = sys.argv[1], sys.argv[2], sys.argv[3]
+data = bytearray(open(src, "rb").read())
+# Patch e_machine (offset 18..20 LE) to EM_SPARC (2) which matches neither x86_64 nor aarch64/riscv
+arch_copy = bytearray(data)
+arch_copy[18] = 2
+arch_copy[19] = 0
+open(dst_arch, "wb").write(arch_copy)
+# Flip EI_DATA (offset 5) between LSB(1) and MSB(2)
+end_copy = bytearray(data)
+end_copy[5] = 2 if data[5] == 1 else 1
+open(dst_end, "wb").write(end_copy)
+PY
+if "$BOLT" -r "$ROOT" "$WORK/foreign-arch-bin" 2>/dev/null; then
+	fail "foreign-arch ELF should have been rejected"
+fi
+if "$BOLT" -r "$ROOT" "$WORK/foreign-endian-bin" 2>/dev/null; then
+	fail "wrong-endian ELF should have been rejected"
+fi
+
+echo "==> 12. Testing hyphenated date & channel (dev/nightly) version inference + naked compile"
+mkdir -p "$WORK/odinsrc/bin"
+printf '#!/bin/sh\necho odin-ok\n' > "$WORK/odinsrc/bin/odin"
+chmod 0755 "$WORK/odinsrc/bin/odin"
+tar -czf "$WORK/odin-linux-amd64-dev-2026-12.tar.gz" -C "$WORK" odinsrc
+"$BOLT" -r "$ROOT" "$WORK/odin-linux-amd64-dev-2026-12.tar.gz"
+assert_eq "$(readlink "$ROOT/current/odin")" "../packages/odin/dev-2026.12" "odin@dev-2026.12 inferred"
+
+mkdir -p "$WORK/nvnightly/bin"
+printf '#!/bin/sh\necho nightly-ok\n' > "$WORK/nvnightly/bin/nvnightly"
+chmod 0755 "$WORK/nvnightly/bin/nvnightly"
+tar -czf "$WORK/neovim-nightly-linux64.tar.gz" -C "$WORK" nvnightly
+"$BOLT" -r "$ROOT" "$WORK/neovim-nightly-linux64.tar.gz"
+assert_eq "$(readlink "$ROOT/current/neovim")" "../packages/neovim/nightly" "neovim@nightly inferred"
+
+# Verify compilation succeeds even without external -D_GNU_SOURCE flag
+cc -std=c17 -Wall -Wextra -Wpedantic -o "$WORK/bolt-naked" main.c util.c detect.c ingest.c commands.c -larchive
+
 echo "ALL TESTS PASSED!"
