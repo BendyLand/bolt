@@ -52,7 +52,7 @@ static int cmp_cstr_ptr(const void* a, const void* b)
 {
 	const char* sa = *(const char* const*)a;
 	const char* sb = *(const char* const*)b;
-	return strcmp(sa, sb);
+	return strverscmp(sa, sb);
 }
 
 void strlist_sort(strlist_t* list)
@@ -159,6 +159,7 @@ int rm_rf(const char* path)
 		return -1;
 	}
 	if (!S_ISDIR(st.st_mode)) return unlink(path);
+	if ((st.st_mode & S_IRWXU) != S_IRWXU) chmod(path, st.st_mode | S_IRWXU);
 	DIR* d = opendir(path);
 	if (!d) return -1;
 	struct dirent* de;

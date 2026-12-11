@@ -205,21 +205,42 @@ bool is_installable_executable(const char* path)
 	return ok;
 }
 
-static bool strip_known_suffix(char* stem)
+static bool strip_suffix_list(char* stem, const char* const* list, size_t count)
 {
-	static const char* const suffixes[] = {
-		".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz4", ".tar.lz", ".tgz", ".txz",
-		".tbz2", ".tbz", ".tzst", ".tar", ".zip", ".7z", ".AppImage", ".appimage", ".sh", ".run",
-		".bin"};
 	size_t len = strlen(stem);
-	for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
-		size_t slen = strlen(suffixes[i]);
-		if (len > slen && strcasecmp(stem + len - slen, suffixes[i]) == 0) {
+	for (size_t i = 0; i < count; i++) {
+		size_t slen = strlen(list[i]);
+		if (len > slen && strcasecmp(stem + len - slen, list[i]) == 0) {
 			stem[len - slen] = '\0';
 			return true;
 		}
 	}
 	return false;
+}
+
+static bool strip_known_suffix(char* stem)
+{
+	static const char* const archive_suffixes[] = {
+		".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz4", ".tar.lz", ".tgz", ".txz",
+		".tbz2", ".tbz", ".tzst", ".tar", ".zip", ".7z"};
+	static const char* const raw_comp_suffixes[] = {
+		".gz", ".xz", ".bz2", ".zst", ".lz4", ".lz"};
+	static const char* const exe_suffixes[] = {
+		".AppImage", ".appimage", ".sh", ".run", ".bin"};
+	if (strip_suffix_list(stem, archive_suffixes, sizeof(archive_suffixes) / sizeof(archive_suffixes[0]))) {
+		return true;
+	}
+	bool stripped_raw = strip_suffix_list(
+		stem,
+		raw_comp_suffixes,
+		sizeof(raw_comp_suffixes) / sizeof(raw_comp_suffixes[0])
+	);
+	bool stripped_exe = strip_suffix_list(
+		stem,
+		exe_suffixes,
+		sizeof(exe_suffixes) / sizeof(exe_suffixes[0])
+	);
+	return stripped_raw || stripped_exe;
 }
 
 static bool is_os_arch_token(const char* tok)
@@ -309,12 +330,21 @@ int infer_name_version(
 	char stem[PATH_MAX];
 	if (snprintf(stem, sizeof(stem), "%s", base) >= (int)sizeof(stem)) return -1;
 	strip_known_suffix(stem);
-	/* Tokenize on '-' and '_', preserving "x86_64" via OS/arch filter */
+	/* Tokenize on '-' and '_', recording original separators while filtering "x86_64" etc. */
 	char* tokens[64];
+	char seps[64];
 	size_t ntok = 0;
-	char* save = NULL;
-	for (char* t = strtok_r(stem, "-_", &save); t && ntok < 64; t = strtok_r(NULL, "-_", &save)) {
-		tokens[ntok++] = t;
+	char* p = stem;
+	char prev_sep = '\0';
+	while (*p && ntok < 64) {
+		while (*p == '-' || *p == '_') {
+			prev_sep = *p;
+			*p++ = '\0';
+		}
+		if (!*p) break;
+		seps[ntok] = prev_sep;
+		tokens[ntok++] = p;
+		while (*p && *p != '-' && *p != '_') p++;
 	}
 	char name_acc[256] = {0};
 	char ver_acc[128] = {0};
@@ -338,7 +368,9 @@ int infer_name_version(
 		}
 		if (!found_ver) {
 			size_t cur = strlen(name_acc);
-			if (cur > 0 && cur + 1 < sizeof(name_acc)) name_acc[cur++] = '-';
+			if (cur > 0 && cur + 1 < sizeof(name_acc)) {
+				name_acc[cur++] = seps[i] ? seps[i] : '-';
+			}
 			snprintf(name_acc + cur, sizeof(name_acc) - cur, "%s", tok);
 		}
 	}

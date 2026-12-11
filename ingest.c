@@ -2,6 +2,7 @@
 #include <archive_entry.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,7 +32,11 @@ static bool is_safe_archive_relpath(const char* p, const char** cleaned_out)
 	return true;
 }
 
-static int extract_archive_to_dir(const char* archive_path, const char* dest_dir)
+static int extract_archive_to_dir(
+	const char* archive_path,
+	const char* dest_dir,
+	const char* raw_pkg_name
+)
 {
 	struct archive* a = archive_read_new();
 	struct archive* ext = archive_write_disk_new();
@@ -41,6 +46,7 @@ static int extract_archive_to_dir(const char* archive_path, const char* dest_dir
 		return -1;
 	}
 	archive_read_support_format_all(a);
+	archive_read_support_format_raw(a);
 	archive_read_support_filter_all(a);
 	int flags = ARCHIVE_EXTRACT_TIME | ARCHIVE_EXTRACT_PERM | ARCHIVE_EXTRACT_SECURE_NODOTDOT | ARCHIVE_EXTRACT_SECURE_SYMLINKS;
 	archive_write_disk_set_options(ext, flags);
@@ -58,6 +64,8 @@ static int extract_archive_to_dir(const char* archive_path, const char* dest_dir
 	}
 	int rc = 0;
 	size_t entries = 0;
+	bool was_raw = false;
+	char raw_dest[PATH_MAX] = {0};
 	struct archive_entry* entry;
 	while (1) {
 		int r = archive_read_next_header(a, &entry);
@@ -67,20 +75,40 @@ static int extract_archive_to_dir(const char* archive_path, const char* dest_dir
 			rc = -1;
 			break;
 		}
-		const char* raw_path = archive_entry_pathname(entry);
-		const char* rel = NULL;
-		if (!raw_path || !is_safe_archive_relpath(raw_path, &rel)) {
-			fprintf(stderr, "bolt: unsafe path in archive: %s\n", raw_path ? raw_path : "(null)");
-			rc = -1;
-			break;
-		}
-		if (*rel == '\0') continue;
+		bool is_raw = (archive_format(a) == ARCHIVE_FORMAT_RAW);
 		char full_dest[PATH_MAX];
-		if (path_join(full_dest, sizeof(full_dest), dest_dir, rel) < 0) {
-			rc = -1;
-			break;
+		if (is_raw) {
+			if (archive_filter_count(a) <= 1 || archive_filter_code(a, 0) == ARCHIVE_FILTER_NONE) {
+				fprintf(stderr, "bolt: unsupported archive or file format: %s\n", archive_path);
+				rc = -1;
+				break;
+			}
+			char bin_dir[PATH_MAX];
+			if (path_join(bin_dir, sizeof(bin_dir), dest_dir, "bin") < 0 ||
+				path_join(full_dest, sizeof(full_dest), bin_dir, raw_pkg_name) < 0) {
+				rc = -1;
+				break;
+			}
+			archive_entry_set_pathname(entry, full_dest);
+			archive_entry_set_perm(entry, 0755);
+			snprintf(raw_dest, sizeof(raw_dest), "%s", full_dest);
+			was_raw = true;
 		}
-		archive_entry_set_pathname(entry, full_dest);
+		else {
+			const char* raw_path = archive_entry_pathname(entry);
+			const char* rel = NULL;
+			if (!raw_path || !is_safe_archive_relpath(raw_path, &rel)) {
+				fprintf(stderr, "bolt: unsafe path in archive: %s\n", raw_path ? raw_path : "(null)");
+				rc = -1;
+				break;
+			}
+			if (*rel == '\0') continue;
+			if (path_join(full_dest, sizeof(full_dest), dest_dir, rel) < 0) {
+				rc = -1;
+				break;
+			}
+			archive_entry_set_pathname(entry, full_dest);
+		}
 		const char* hl = archive_entry_hardlink(entry);
 		if (hl) {
 			const char* hl_rel = NULL;
@@ -102,7 +130,7 @@ static int extract_archive_to_dir(const char* archive_path, const char* dest_dir
 			rc = -1;
 			break;
 		}
-		if (archive_entry_size(entry) > 0) {
+		if (!hl && (is_raw || !archive_entry_size_is_set(entry) || archive_entry_size(entry) > 0)) {
 			const void* buff;
 			size_t size;
 			la_int64_t offset;
@@ -135,6 +163,14 @@ static int extract_archive_to_dir(const char* archive_path, const char* dest_dir
 	archive_write_free(ext);
 	if (rc == 0 && entries == 0) {
 		fprintf(stderr, "bolt: archive '%s' was empty\n", archive_path);
+		return -1;
+	}
+	if (rc == 0 && was_raw && !is_installable_executable(raw_dest)) {
+		fprintf(
+			stderr,
+			"bolt: compressed file '%s' is not an executable ELF or script\n",
+			archive_path
+		);
 		return -1;
 	}
 	return rc;
@@ -174,6 +210,7 @@ static int strip_single_root_dir(const char* packages_dir, const char* staging_d
 		if (path_join(child, sizeof(child), staging_dir, single_name) < 0) return -1;
 		struct stat st;
 		if (lstat(child, &st) < 0 || !S_ISDIR(st.st_mode)) return 0;
+		if ((st.st_mode & S_IRWXU) != S_IRWXU) chmod(child, st.st_mode | S_IRWXU);
 		char unwrap_tmp[PATH_MAX];
 		int n = snprintf(
 			unwrap_tmp,
@@ -286,11 +323,25 @@ static void ensure_staging_exec_perms(
 	else {
 		snprintf(base, sizeof(base), "%s", staging_dir);
 	}
+	char abs_staging[PATH_MAX] = {0};
+	if (!realpath(staging_dir, abs_staging)) abs_staging[0] = '\0';
+	size_t slen = strlen(abs_staging);
 	for (size_t i = 0; i < exes->count; i++) {
 		char fpath[PATH_MAX];
 		if (path_join(fpath, sizeof(fpath), base, exes->items[i]) < 0) continue;
 		struct stat lst;
-		if (lstat(fpath, &lst) == 0 && S_ISREG(lst.st_mode)) chmod(fpath, 0755);
+		if (lstat(fpath, &lst) != 0) continue;
+		if (S_ISREG(lst.st_mode)) {
+			chmod(fpath, 0755);
+		}
+		else if (S_ISLNK(lst.st_mode) && slen > 0) {
+			char abs_target[PATH_MAX];
+			if (realpath(fpath, abs_target) && strncmp(abs_target, abs_staging, slen) == 0 &&
+				abs_target[slen] == '/') {
+				struct stat tst;
+				if (stat(abs_target, &tst) == 0 && S_ISREG(tst.st_mode)) chmod(abs_target, 0755);
+			}
+		}
 	}
 }
 
@@ -511,6 +562,18 @@ int wire_package_links(const bolt_paths_t* paths, const char* pkg, const char* v
 	return 0;
 }
 
+static int commit_slot_entry(const char* staged_entry, const char* final_ver_dir, bool slot_exists)
+{
+	if (!slot_exists) return rename(staged_entry, final_ver_dir);
+	if (renameat2(AT_FDCWD, staged_entry, AT_FDCWD, final_ver_dir, RENAME_EXCHANGE) == 0) {
+		rm_rf(staged_entry);
+		return 0;
+	}
+	/* Fallback if filesystem does not support RENAME_EXCHANGE (EINVAL/ENOSYS) */
+	if (rm_rf(final_ver_dir) < 0) return -1;
+	return rename(staged_entry, final_ver_dir);
+}
+
 int bolt_install(const bolt_paths_t* paths, const char* target, const install_opts_t* opts)
 {
 	struct stat st;
@@ -578,9 +641,17 @@ int bolt_install(const bolt_paths_t* paths, const char* target, const install_op
 			strlist_free(&exes);
 			return -1;
 		}
-		if (slot_exists) rm_rf(final_ver_dir);
-		if (symlink(abs_target, final_ver_dir) < 0) {
+		char tmp_link[PATH_MAX];
+		int ln = snprintf(tmp_link, sizeof(tmp_link), "%s/.link-tmp-%d", pkg_dir, (int)getpid());
+		if (ln < 0 || (size_t)ln >= sizeof(tmp_link)) {
+			strlist_free(&exes);
+			return -1;
+		}
+		rm_rf(tmp_link);
+		if (symlink(abs_target, tmp_link) < 0 ||
+			commit_slot_entry(tmp_link, final_ver_dir, slot_exists) < 0) {
 			perror("bolt: symlink package slot");
+			rm_rf(tmp_link);
 			strlist_free(&exes);
 			return -1;
 		}
@@ -632,13 +703,14 @@ int bolt_install(const bolt_paths_t* paths, const char* target, const install_op
 		}
 	}
 	else if (kind == TARGET_DIR) {
-		if (copy_tree(target, staging) < 0) {
+		char abs_target[PATH_MAX];
+		if (!realpath(target, abs_target) || copy_tree(abs_target, staging) < 0) {
 			perror("bolt: copy directory");
 			rc = -1;
 		}
 	}
 	else if (kind == TARGET_ARCHIVE) {
-		if (extract_archive_to_dir(target, staging) < 0 ||
+		if (extract_archive_to_dir(target, staging, pkg) < 0 ||
 			strip_single_root_dir(paths->packages, staging) < 0) {
 			rc = -1;
 		}
@@ -673,15 +745,7 @@ int bolt_install(const bolt_paths_t* paths, const char* target, const install_op
 		strlist_free(&exes);
 		return -1;
 	}
-	if (slot_exists) {
-		if (rm_rf(final_ver_dir) < 0) {
-			perror("bolt: remove existing version");
-			rm_rf(staging);
-			strlist_free(&exes);
-			return -1;
-		}
-	}
-	if (rename(staging, final_ver_dir) < 0) {
+	if (commit_slot_entry(staging, final_ver_dir, slot_exists) < 0) {
 		perror("bolt: commit package");
 		rm_rf(staging);
 		strlist_free(&exes);

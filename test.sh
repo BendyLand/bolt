@@ -142,14 +142,74 @@ fi
 assert_eq "$("$ROOT/bin/nvim")" "nvim-0.11.0-runtime-ok" "nvim not hijacked"
 [ -z "$(find "$ROOT/packages" -maxdepth 1 -name '.staging-*')" ] || fail "leftover staging dir"
 
-echo "==> 7. Testing info, version removal with fallback, and full package removal"
+echo "==> 7. Testing natural strverscmp fallback (0.11.0 -> 0.10.4 over 0.9.0) & full removal"
+printf 'nvim-0.9.0-runtime-ok\n' > "$PKGSRC/share/nvim/runtime/version.txt"
+tar -czf "$WORK/nvim-linux64-v0.9.0.tar.gz" -C "$WORK/nvim-src" nvim-linux64
+"$BOLT" -r "$ROOT" "$WORK/nvim-linux64-v0.9.0.tar.gz"
+"$BOLT" -r "$ROOT" use nvim 0.11.0
+
 "$BOLT" -r "$ROOT" info nvim | grep -q "0.11.0\*" || fail "bolt info active marker"
 "$BOLT" -r "$ROOT" rm nvim 0.11.0
-assert_eq "$("$ROOT/bin/nvim")" "nvim-0.10.4-runtime-ok" "active version fell back to 0.10.4"
+assert_eq "$("$ROOT/bin/nvim")" "nvim-0.10.4-runtime-ok" "active version fell back to 0.10.4 (not 0.9.0)"
 
 "$BOLT" -r "$ROOT" rm nvim
 [ ! -L "$ROOT/bin/nvim" ] || fail "bin/nvim not cleaned up"
 [ ! -L "$ROOT/current/nvim" ] || fail "current/nvim not cleaned up"
 [ ! -L "$ROOT/share/man/man1/nvim.1" ] || fail "man1/nvim.1 not cleaned up"
+
+echo "==> 8. Testing read-only (0555) tarball directories & atomic --force reinstall"
+mkdir -p "$WORK/ro-src/ropkg-1.0.0/bin"
+printf '#!/bin/sh\necho ro-v1\n' > "$WORK/ro-src/ropkg-1.0.0/bin/ropkg"
+chmod 0555 "$WORK/ro-src/ropkg-1.0.0/bin/ropkg" "$WORK/ro-src/ropkg-1.0.0/bin" "$WORK/ro-src/ropkg-1.0.0"
+tar -czf "$WORK/ropkg-1.0.0.tar.gz" -C "$WORK/ro-src" ropkg-1.0.0
+chmod -R u+w "$WORK/ro-src"
+
+"$BOLT" -r "$ROOT" "$WORK/ropkg-1.0.0.tar.gz"
+assert_eq "$("$ROOT/bin/ropkg")" "ro-v1" "0555 tarball installed"
+
+printf '#!/bin/sh\necho ro-v1-reinstalled\n' > "$WORK/ro-src/ropkg-1.0.0/bin/ropkg"
+chmod 0555 "$WORK/ro-src/ropkg-1.0.0/bin/ropkg" "$WORK/ro-src/ropkg-1.0.0/bin" "$WORK/ro-src/ropkg-1.0.0"
+tar -czf "$WORK/ropkg-1.0.0.tar.gz" -C "$WORK/ro-src" ropkg-1.0.0
+chmod -R u+w "$WORK/ro-src"
+
+"$BOLT" -r "$ROOT" --force "$WORK/ropkg-1.0.0.tar.gz"
+assert_eq "$("$ROOT/bin/ropkg")" "ro-v1-reinstalled" "atomic RENAME_EXCHANGE --force over 0555 slot"
+"$BOLT" -r "$ROOT" rm ropkg
+[ ! -d "$ROOT/packages/ropkg" ] || fail "0555 package directory was not deleted"
+
+echo "==> 9. Testing copy-mode on symlink-to-directory & underscore name preservation"
+mkdir -p "$WORK/real_dir/bin"
+printf '#!/bin/sh\necho symdir-ok\n' > "$WORK/real_dir/bin/my_sym_tool"
+chmod 0755 "$WORK/real_dir/bin/my_sym_tool"
+ln -s "$WORK/real_dir" "$WORK/my_sym_dir-1.2.0"
+"$BOLT" -r "$ROOT" "$WORK/my_sym_dir-1.2.0"
+assert_eq "$("$ROOT/bin/my_sym_tool")" "symdir-ok" "copy-mode symlink-to-directory"
+[ -d "$ROOT/packages/my_sym_dir/1.2.0" ] || fail "underscore package name my_sym_dir not preserved"
+
+printf '#!/bin/sh\necho underscore-script-ok\n' > "$WORK/my_tool_script.sh"
+"$BOLT" -r "$ROOT" "$WORK/my_tool_script.sh"
+assert_eq "$("$ROOT/bin/my_tool_script")" "underscore-script-ok" "underscore preserved on single script"
+
+echo "==> 10. Testing raw .gz single binary & .zip symlinked executable chmod"
+gzip -c "$WORK/zig-linux-x86_64-0.14.0" > "$WORK/tree_sitter-linux-x64-v0.24.0.gz"
+"$BOLT" -r "$ROOT" "$WORK/tree_sitter-linux-x64-v0.24.0.gz"
+assert_eq "$("$ROOT/bin/tree_sitter")" "0.14.0" "raw .gz binary decompressed & slotted"
+
+gzip -c "$PKGSRC/lib/libhelper.so" > "$WORK/badlib-1.0.gz"
+if "$BOLT" -r "$ROOT" "$WORK/badlib-1.0.gz" 2>/dev/null; then
+	fail "compressed .so should have been rejected"
+fi
+printf 'plain text not an archive\n' > "$WORK/notes.txt"
+if "$BOLT" -r "$ROOT" "$WORK/notes.txt" 2>/dev/null; then
+	fail "uncompressed plain text should have been rejected"
+fi
+
+mkdir -p "$WORK/zippkg/bin" "$WORK/zippkg/lib"
+printf '#!/bin/sh\necho zip-symlink-ok\n' > "$WORK/zippkg/lib/ziptool.sh"
+chmod 0644 "$WORK/zippkg/lib/ziptool.sh"
+ln -s ../lib/ziptool.sh "$WORK/zippkg/bin/ziptool"
+(cd "$WORK" && zip -qry "$WORK/ziptool-2.0.0.zip" zippkg)
+"$BOLT" -r "$ROOT" "$WORK/ziptool-2.0.0.zip"
+assert_eq "$("$ROOT/bin/ziptool")" "zip-symlink-ok" ".zip symlink target chmod 0755"
 
 echo "ALL TESTS PASSED!"
