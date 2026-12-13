@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define BOLT_VERSION "0.1.1"
+#define BOLT_VERSION "0.1.2"
 
 typedef enum
 {
@@ -40,11 +40,21 @@ typedef struct
 
 typedef struct
 {
+	strlist_t only;
+	strlist_t exclude;
+	bool no_shadow;
+} bin_filter_t;
+
+typedef struct
+{
 	const char* root_override;
 	const char* name_override;
 	const char* ver_override;
 	bool link_mode;
 	bool force;
+	bin_filter_t filter;
+	bool has_filter_opts;
+	bool reset_filter;
 } install_opts_t;
 
 typedef struct
@@ -74,6 +84,22 @@ int read_current_version(
 	char* ver_buf,
 	size_t ver_size
 );
+void filter_init(bin_filter_t* f);
+void filter_free(bin_filter_t* f);
+bool filter_is_active(const bin_filter_t* f);
+int filter_add_csv(strlist_t* list, const char* csv);
+int filter_load(const bolt_paths_t* paths, const char* pkg, bin_filter_t* out);
+int filter_save(const bolt_paths_t* paths, const char* pkg, const bin_filter_t* f);
+int filter_clear(const bolt_paths_t* paths, const char* pkg);
+void filter_format(const bin_filter_t* f, char* buf, size_t size);
+int filter_apply(
+	const bolt_paths_t* paths,
+	const char* pkg,
+	const bin_filter_t* f,
+	const strlist_t* all_exes,
+	strlist_t* exposed_out,
+	strlist_t* hidden_out
+);
 /* detect.c */
 int classify_target(const char* path, const struct stat* st, target_kind_t* out_kind);
 bool is_installable_executable(const char* path);
@@ -101,7 +127,13 @@ int unwire_package_links(const bolt_paths_t* paths, const char* pkg);
 int cmd_list(const bolt_paths_t* paths, const char* filter_pkg);
 int cmd_export(const bolt_paths_t* paths, const char* filter_pkg, const export_opts_t* opts);
 int cmd_info(const bolt_paths_t* paths, const char* pkg);
-int cmd_use(const bolt_paths_t* paths, const char* pkg, const char* ver, bool force);
+int cmd_use(
+	const bolt_paths_t* paths,
+	const char* pkg,
+	const char* ver,
+	const install_opts_t* opts
+);
+int cmd_filter(const bolt_paths_t* paths, const char* pkg, const install_opts_t* opts);
 int cmd_rm(const bolt_paths_t* paths, const char* pkg, const char* ver);
 
 #endif /* BOLT_H */

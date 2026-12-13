@@ -2,9 +2,11 @@
 #include "bolt.h"
 /* clang-format on */
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -349,6 +351,267 @@ int read_current_version(const bolt_paths_t* paths, const char* pkg, char* ver_b
 	const char* ver = slash ? slash + 1 : target;
 	if (!*ver || strlen(ver) >= ver_size) return -1;
 	snprintf(ver_buf, ver_size, "%s", ver);
+	return 0;
+}
+
+void filter_init(bin_filter_t* f)
+{
+	strlist_init(&f->only);
+	strlist_init(&f->exclude);
+	f->no_shadow = false;
+}
+
+void filter_free(bin_filter_t* f)
+{
+	if (!f) return;
+	strlist_free(&f->only);
+	strlist_free(&f->exclude);
+	f->no_shadow = false;
+}
+
+bool filter_is_active(const bin_filter_t* f)
+{
+	if (!f) return false;
+	return f->only.count > 0 || f->exclude.count > 0 || f->no_shadow;
+}
+
+static bool is_valid_glob_token(const char* s)
+{
+	if (!s || !*s) return false;
+	for (const char* p = s; *p; p++) {
+		if (*p == '/' || iscntrl((unsigned char)*p)) return false;
+	}
+	return true;
+}
+
+int filter_add_csv(strlist_t* list, const char* csv)
+{
+	if (!csv || !*csv) {
+		fprintf(stderr, "bolt: empty binary filter pattern\n");
+		return -1;
+	}
+	const char* p = csv;
+	size_t added = 0;
+	while (*p) {
+		const char* comma = strchr(p, ',');
+		size_t len = comma ? (size_t)(comma - p) : strlen(p);
+		while (len > 0 && (p[0] == ' ' || p[0] == '\t')) {
+			p++;
+			len--;
+		}
+		while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+		if (len == 0 || len >= 256) {
+			fprintf(stderr, "bolt: invalid binary filter pattern in '%s'\n", csv);
+			return -1;
+		}
+		char pat[256];
+		memcpy(pat, p, len);
+		pat[len] = '\0';
+		if (!is_valid_glob_token(pat)) {
+			fprintf(stderr, "bolt: invalid binary filter pattern '%s'\n", pat);
+			return -1;
+		}
+		if (!strlist_contains(list, pat)) {
+			if (strlist_push(list, pat) < 0) return -1;
+		}
+		added++;
+		if (!comma) break;
+		p = comma + 1;
+	}
+	return added > 0 ? 0 : -1;
+}
+
+static int filter_file_path(const bolt_paths_t* paths, const char* pkg, char* buf, size_t size)
+{
+	char pkg_dir[PATH_MAX];
+	if (path_join(pkg_dir, sizeof(pkg_dir), paths->packages, pkg) < 0) return -1;
+	return path_join(buf, size, pkg_dir, ".bolt-filter");
+}
+
+int filter_load(const bolt_paths_t* paths, const char* pkg, bin_filter_t* out)
+{
+	filter_free(out);
+	filter_init(out);
+	char fpath[PATH_MAX];
+	if (filter_file_path(paths, pkg, fpath, sizeof(fpath)) < 0) return -1;
+	FILE* fp = fopen(fpath, "r");
+	if (!fp) {
+		if (errno == ENOENT) return 0;
+		return -1;
+	}
+	char line[512];
+	while (fgets(line, sizeof(line), fp)) {
+		line[strcspn(line, "\r\n")] = '\0';
+		if (line[0] == '\0' || line[0] == '#') continue;
+		if (strncmp(line, "only ", 5) == 0) {
+			if (is_valid_glob_token(line + 5) && !strlist_contains(&out->only, line + 5)) {
+				strlist_push(&out->only, line + 5);
+			}
+		}
+		else if (strncmp(line, "exclude ", 8) == 0) {
+			if (is_valid_glob_token(line + 8) && !strlist_contains(&out->exclude, line + 8)) {
+				strlist_push(&out->exclude, line + 8);
+			}
+		}
+		else if (strcmp(line, "no-shadow") == 0) {
+			out->no_shadow = true;
+		}
+	}
+	fclose(fp);
+	return 0;
+}
+
+int filter_clear(const bolt_paths_t* paths, const char* pkg)
+{
+	char fpath[PATH_MAX];
+	if (filter_file_path(paths, pkg, fpath, sizeof(fpath)) < 0) return -1;
+	if (unlink(fpath) < 0 && errno != ENOENT) return -1;
+	return 0;
+}
+
+int filter_save(const bolt_paths_t* paths, const char* pkg, const bin_filter_t* f)
+{
+	if (!filter_is_active(f)) return filter_clear(paths, pkg);
+	char fpath[PATH_MAX];
+	char tmp_path[PATH_MAX];
+	if (filter_file_path(paths, pkg, fpath, sizeof(fpath)) < 0) return -1;
+	int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp-%d", fpath, (int)getpid());
+	if (n < 0 || (size_t)n >= sizeof(tmp_path)) return -1;
+	FILE* fp = fopen(tmp_path, "w");
+	if (!fp) return -1;
+	for (size_t i = 0; i < f->only.count; i++) fprintf(fp, "only %s\n", f->only.items[i]);
+	for (size_t i = 0; i < f->exclude.count; i++) fprintf(fp, "exclude %s\n", f->exclude.items[i]);
+	if (f->no_shadow) fprintf(fp, "no-shadow\n");
+	if (fclose(fp) != 0) {
+		unlink(tmp_path);
+		return -1;
+	}
+	if (rename(tmp_path, fpath) < 0) {
+		unlink(tmp_path);
+		return -1;
+	}
+	return 0;
+}
+
+void filter_format(const bin_filter_t* f, char* buf, size_t size)
+{
+	if (!size) return;
+	if (!filter_is_active(f)) {
+		snprintf(buf, size, "(none)");
+		return;
+	}
+	size_t off = 0;
+	buf[0] = '\0';
+	if (f->only.count > 0) {
+		int n = snprintf(buf + off, size - off, "only=");
+		if (n > 0 && off + (size_t)n < size) off += (size_t)n;
+		for (size_t i = 0; i < f->only.count && off + 1 < size; i++) {
+			n = snprintf(buf + off, size - off, "%s%s", i > 0 ? "," : "", f->only.items[i]);
+			if (n > 0 && off + (size_t)n < size) off += (size_t)n;
+			else break;
+		}
+	}
+	if (f->exclude.count > 0 && off + 1 < size) {
+		int n = snprintf(buf + off, size - off, "%sexclude=", off > 0 ? "  " : "");
+		if (n > 0 && off + (size_t)n < size) off += (size_t)n;
+		for (size_t i = 0; i < f->exclude.count && off + 1 < size; i++) {
+			n = snprintf(buf + off, size - off, "%s%s", i > 0 ? "," : "", f->exclude.items[i]);
+			if (n > 0 && off + (size_t)n < size) off += (size_t)n;
+			else break;
+		}
+	}
+	if (f->no_shadow && off + 1 < size) {
+		snprintf(buf + off, size - off, "%sno-shadow", off > 0 ? "  " : "");
+	}
+}
+
+static bool matches_any_glob(const strlist_t* globs, const char* name)
+{
+	for (size_t i = 0; i < globs->count; i++) {
+		if (fnmatch(globs->items[i], name, 0) == 0) return true;
+	}
+	return false;
+}
+
+static bool is_exe_shadowed(
+	const bolt_paths_t* paths,
+	const char* abs_bolt_bin,
+	const char* pkg,
+	const char* exe
+)
+{
+	/* Never treat the package's primary namesake binary as supplementary */
+	if (strcmp(exe, pkg) == 0) return false;
+	/* Also skip colliding with binaries already owned by another bolt package */
+	char bolt_link[PATH_MAX];
+	if (path_join(bolt_link, sizeof(bolt_link), paths->bin, exe) == 0) {
+		char owner[256];
+		int orc = read_bin_owner(bolt_link, owner, sizeof(owner));
+		if (orc == 0 || (orc == 1 && strcmp(owner, pkg) != 0)) return true;
+	}
+	const char* path_env = getenv("PATH");
+	if (!path_env || !*path_env) return false;
+	const char* p = path_env;
+	while (*p) {
+		const char* colon = strchr(p, ':');
+		size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+		while (dlen > 1 && p[dlen - 1] == '/') dlen--;
+		if (dlen > 0 && dlen < PATH_MAX) {
+			char dir[PATH_MAX];
+			memcpy(dir, p, dlen);
+			dir[dlen] = '\0';
+			bool is_self_bin = (strcmp(dir, paths->bin) == 0);
+			if (!is_self_bin && abs_bolt_bin[0] != '\0') {
+				char abs_dir[PATH_MAX];
+				if (realpath(dir, abs_dir) && strcmp(abs_dir, abs_bolt_bin) == 0) {
+					is_self_bin = true;
+				}
+			}
+			if (!is_self_bin) {
+				char cand[PATH_MAX];
+				struct stat st;
+				if (path_join(cand, sizeof(cand), dir, exe) == 0 && stat(cand, &st) == 0 &&
+					S_ISREG(st.st_mode) && access(cand, X_OK) == 0) {
+					return true;
+				}
+			}
+		}
+		if (!colon) break;
+		p = colon + 1;
+	}
+	return false;
+}
+
+int filter_apply(
+	const bolt_paths_t* paths,
+	const char* pkg,
+	const bin_filter_t* f,
+	const strlist_t* all_exes,
+	strlist_t* exposed_out,
+	strlist_t* hidden_out
+)
+{
+	char abs_bolt_bin[PATH_MAX] = {0};
+	if (f && f->no_shadow) {
+		if (!realpath(paths->bin, abs_bolt_bin)) abs_bolt_bin[0] = '\0';
+	}
+	for (size_t i = 0; i < all_exes->count; i++) {
+		const char* exe = all_exes->items[i];
+		bool keep = true;
+		if (f) {
+			if (f->only.count > 0 && !matches_any_glob(&f->only, exe)) keep = false;
+			if (keep && f->exclude.count > 0 && matches_any_glob(&f->exclude, exe)) keep = false;
+			if (keep && f->no_shadow && is_exe_shadowed(paths, abs_bolt_bin, pkg, exe)) {
+				keep = false;
+			}
+		}
+		if (keep) {
+			if (exposed_out && strlist_push(exposed_out, exe) < 0) return -1;
+		}
+		else {
+			if (hidden_out && strlist_push(hidden_out, exe) < 0) return -1;
+		}
+	}
 	return 0;
 }
 

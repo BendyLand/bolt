@@ -4,6 +4,7 @@
 
 #include <archive.h>
 #include <archive_entry.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -466,6 +467,24 @@ int unwire_package_links(const bolt_paths_t* paths, const char* pkg)
 	return 0;
 }
 
+static void extract_man_stem(const char* rel_man_path, char* stem, size_t size)
+{
+	const char* base = strrchr(rel_man_path, '/');
+	base = base ? base + 1 : rel_man_path;
+	snprintf(stem, size, "%s", base);
+	static const char* const comp_exts[] = {".gz", ".xz", ".bz2", ".zst", ".lz4", ".lz"};
+	size_t len = strlen(stem);
+	for (size_t i = 0; i < sizeof(comp_exts) / sizeof(comp_exts[0]); i++) {
+		size_t elen = strlen(comp_exts[i]);
+		if (len > elen && strcasecmp(stem + len - elen, comp_exts[i]) == 0) {
+			stem[len - elen] = '\0';
+			break;
+		}
+	}
+	char* dot = strrchr(stem, '.');
+	if (dot && dot > stem && isdigit((unsigned char)dot[1])) *dot = '\0';
+}
+
 /*
  * Atomically points current/<pkg> -> ../packages/<pkg>/<ver> and reconciles
  * bin/ and share/man/ symlinks. Existing bin/ symlinks that already point
@@ -480,43 +499,50 @@ int wire_package_links(const bolt_paths_t* paths, const char* pkg, const char* v
 		return -1;
 	}
 	bool has_bin_dir = false;
+	strlist_t all_exes;
 	strlist_t exes;
+	strlist_t hidden_exes;
 	strlist_t manpages;
 	strlist_t man_tails;
+	bin_filter_t flt;
+	strlist_init(&all_exes);
 	strlist_init(&exes);
+	strlist_init(&hidden_exes);
 	strlist_init(&manpages);
 	strlist_init(&man_tails);
-	if (discover_package_assets(ver_dir, &has_bin_dir, &exes, &manpages) < 0) {
-		strlist_free(&exes);
-		strlist_free(&manpages);
-		return -1;
-	}
-	if (exes.count == 0) {
+	filter_init(&flt);
+	int rc = -1;
+	if (discover_package_assets(ver_dir, &has_bin_dir, &all_exes, &manpages) < 0) goto cleanup;
+	if (all_exes.count == 0) {
 		fprintf(stderr, "bolt: no executables found in %s@%s\n", pkg, ver);
-		strlist_free(&exes);
-		strlist_free(&manpages);
-		return -1;
+		goto cleanup;
 	}
-	if (check_bin_collisions(paths, pkg, &exes, force) < 0) {
-		strlist_free(&exes);
-		strlist_free(&manpages);
-		return -1;
+	if (filter_load(paths, pkg, &flt) < 0 ||
+		filter_apply(paths, pkg, &flt, &all_exes, &exes, &hidden_exes) < 0) {
+		goto cleanup;
 	}
+	if (exes.count == 0 && !force) {
+		fprintf(
+			stderr,
+			"bolt: filter leaves 0 exposed executables for %s@%s (out of %zu available)\n",
+			pkg,
+			ver,
+			all_exes.count
+		);
+		goto cleanup;
+	}
+	if (check_bin_collisions(paths, pkg, &exes, force) < 0) goto cleanup;
 	/* 1. Flip current/<pkg> -> ../packages/<pkg>/<ver> atomically */
 	char cur_link[PATH_MAX];
 	char cur_target[PATH_MAX];
 	if (path_join(cur_link, sizeof(cur_link), paths->current, pkg) < 0 ||
 		snprintf(cur_target, sizeof(cur_target), "../packages/%s/%s", pkg,
 			ver) >= (int)sizeof(cur_target)) {
-		strlist_free(&exes);
-		strlist_free(&manpages);
-		return -1;
+		goto cleanup;
 	}
 	if (symlink_atomic(cur_target, cur_link) < 0) {
 		perror("bolt: symlink current");
-		strlist_free(&exes);
-		strlist_free(&manpages);
-		return -1;
+		goto cleanup;
 	}
 	/* 2. Ensure bin/<exe> -> ../current/<pkg>/[bin/]<exe> */
 	for (size_t i = 0; i < exes.count; i++) {
@@ -535,11 +561,16 @@ int wire_package_links(const bolt_paths_t* paths, const char* pkg, const char* v
 			if (symlink_atomic(bin_target, bin_link) < 0) perror("bolt: symlink bin");
 		}
 	}
-	/* 3. Remove any bin/ links owned by <pkg> that disappeared in this version */
+	/* 3. Remove any bin/ links owned by <pkg> that disappeared or were filtered out */
 	prune_stale_bin_links(paths, pkg, &exes);
-	/* 4. Wire man pages under share/man/manN/<page> */
+	/* 4. Wire man pages under share/man/manN/<page> (skipping filtered-out binary stems) */
 	for (size_t i = 0; i < manpages.count; i++) {
 		const char* rel = manpages.items[i];
+		if (hidden_exes.count > 0) {
+			char stem[256];
+			extract_man_stem(rel, stem, sizeof(stem));
+			if (strlist_contains(&hidden_exes, stem) && !strlist_contains(&exes, stem)) continue;
+		}
 		const char* tail = man_rel_tail(rel);
 		strlist_push(&man_tails, tail);
 		char dst_link[PATH_MAX];
@@ -561,9 +592,47 @@ int wire_package_links(const bolt_paths_t* paths, const char* pkg, const char* v
 		if (!symlink_matches(dst_link, man_target)) symlink_atomic(man_target, dst_link);
 	}
 	prune_stale_man_links(paths, pkg, &man_tails);
+	rc = 0;
+cleanup:
+	filter_free(&flt);
+	strlist_free(&all_exes);
 	strlist_free(&exes);
+	strlist_free(&hidden_exes);
 	strlist_free(&manpages);
 	strlist_free(&man_tails);
+	return rc;
+}
+
+static int resolve_install_filter(
+	const bolt_paths_t* paths,
+	const char* pkg,
+	const install_opts_t* opts,
+	bin_filter_t* out
+)
+{
+	filter_init(out);
+	if (opts->reset_filter) return 0;
+	if (opts->has_filter_opts) {
+		for (size_t i = 0; i < opts->filter.only.count; i++) {
+			if (strlist_push(&out->only, opts->filter.only.items[i]) < 0) return -1;
+		}
+		for (size_t i = 0; i < opts->filter.exclude.count; i++) {
+			if (strlist_push(&out->exclude, opts->filter.exclude.items[i]) < 0) return -1;
+		}
+		out->no_shadow = opts->filter.no_shadow;
+		return 0;
+	}
+	return filter_load(paths, pkg, out);
+}
+
+static int persist_install_filter(
+	const bolt_paths_t* paths,
+	const char* pkg,
+	const install_opts_t* opts
+)
+{
+	if (opts->reset_filter) return filter_clear(paths, pkg);
+	if (opts->has_filter_opts) return filter_save(paths, pkg, &opts->filter);
 	return 0;
 }
 
@@ -630,50 +699,71 @@ int bolt_install(const bolt_paths_t* paths, const char* target, const install_op
 			return -1;
 		}
 		bool has_bin = false;
+		strlist_t all_exes;
 		strlist_t exes;
+		strlist_t hidden_exes;
+		bin_filter_t eff_flt;
+		strlist_init(&all_exes);
 		strlist_init(&exes);
-		if (discover_package_assets(abs_target, &has_bin, &exes, NULL) < 0 || exes.count == 0) {
+		strlist_init(&hidden_exes);
+		if (resolve_install_filter(paths, pkg, opts, &eff_flt) < 0) {
+			filter_free(&eff_flt);
+			return -1;
+		}
+		int lrc = -1;
+		if (discover_package_assets(abs_target, &has_bin, &all_exes, NULL) < 0 ||
+			all_exes.count == 0) {
 			fprintf(stderr, "bolt: no executables found in directory '%s'\n", target);
-			strlist_free(&exes);
-			return -1;
+			goto link_cleanup;
 		}
-		if (check_bin_collisions(paths, pkg, &exes, opts->force) < 0) {
-			strlist_free(&exes);
-			return -1;
+		if (filter_apply(paths, pkg, &eff_flt, &all_exes, &exes, &hidden_exes) < 0) {
+			goto link_cleanup;
 		}
+		if (exes.count == 0 && !opts->force) {
+			fprintf(
+				stderr,
+				"bolt: filter leaves 0 exposed executables for %s@%s (out of %zu available)\n",
+				pkg,
+				ver,
+				all_exes.count
+			);
+			goto link_cleanup;
+		}
+		if (check_bin_collisions(paths, pkg, &exes, opts->force) < 0) goto link_cleanup;
 		if (mkdir_p(pkg_dir, 0755) < 0) {
 			perror("bolt: mkdir");
-			strlist_free(&exes);
-			return -1;
+			goto link_cleanup;
 		}
 		char tmp_link[PATH_MAX];
 		int ln = snprintf(tmp_link, sizeof(tmp_link), "%s/.link-tmp-%d", pkg_dir, (int)getpid());
-		if (ln < 0 || (size_t)ln >= sizeof(tmp_link)) {
-			strlist_free(&exes);
-			return -1;
-		}
+		if (ln < 0 || (size_t)ln >= sizeof(tmp_link)) goto link_cleanup;
 		rm_rf(tmp_link);
 		if (symlink(abs_target, tmp_link) < 0 ||
 			commit_slot_entry(tmp_link, final_ver_dir, slot_exists) < 0) {
 			perror("bolt: symlink package slot");
 			rm_rf(tmp_link);
-			strlist_free(&exes);
-			return -1;
+			goto link_cleanup;
 		}
-		if (wire_package_links(paths, pkg, ver, opts->force) < 0) {
-			strlist_free(&exes);
-			return -1;
+		if (persist_install_filter(paths, pkg, opts) < 0 ||
+			wire_package_links(paths, pkg, ver, opts->force) < 0) {
+			goto link_cleanup;
 		}
 		printf(
-			"bolt: linked %s@%s (%zu executable%s) -> %s\n",
+			"bolt: linked %s@%s (%zu executable%s",
 			pkg,
 			ver,
 			exes.count,
-			exes.count == 1 ? "" : "s",
-			abs_target
+			exes.count == 1 ? "" : "s"
 		);
+		if (hidden_exes.count > 0) printf("; %zu filtered", hidden_exes.count);
+		printf(") -> %s\n", abs_target);
+		lrc = 0;
+link_cleanup:
+		filter_free(&eff_flt);
+		strlist_free(&all_exes);
 		strlist_free(&exes);
-		return 0;
+		strlist_free(&hidden_exes);
+		return lrc;
 	}
 	/* Stage inside packages/.staging-<pid> on the same filesystem */
 	char staging[PATH_MAX];
@@ -725,52 +815,82 @@ int bolt_install(const bolt_paths_t* paths, const char* target, const install_op
 		return -1;
 	}
 	bool has_bin = false;
+	strlist_t all_exes;
 	strlist_t exes;
+	strlist_t hidden_exes;
+	bin_filter_t eff_flt;
+	strlist_init(&all_exes);
 	strlist_init(&exes);
-	if (discover_package_assets(staging, &has_bin, &exes, NULL) < 0) {
+	strlist_init(&hidden_exes);
+	if (resolve_install_filter(paths, pkg, opts, &eff_flt) < 0) {
 		rm_rf(staging);
-		strlist_free(&exes);
+		filter_free(&eff_flt);
 		return -1;
 	}
-	if (exes.count == 0) {
+	int irc = -1;
+	if (discover_package_assets(staging, &has_bin, &all_exes, NULL) < 0) {
+		rm_rf(staging);
+		goto install_cleanup;
+	}
+	if (all_exes.count == 0) {
 		fprintf(stderr, "bolt: no executables found in '%s'\n", target);
 		rm_rf(staging);
-		strlist_free(&exes);
-		return -1;
+		goto install_cleanup;
 	}
-	ensure_staging_exec_perms(staging, has_bin, &exes);
+	ensure_staging_exec_perms(staging, has_bin, &all_exes);
+	if (filter_apply(paths, pkg, &eff_flt, &all_exes, &exes, &hidden_exes) < 0) {
+		rm_rf(staging);
+		goto install_cleanup;
+	}
+	if (exes.count == 0 && !opts->force) {
+		fprintf(
+			stderr,
+			"bolt: filter leaves 0 exposed executables for %s@%s (out of %zu available)\n",
+			pkg,
+			ver,
+			all_exes.count
+		);
+		rm_rf(staging);
+		goto install_cleanup;
+	}
 	if (check_bin_collisions(paths, pkg, &exes, opts->force) < 0) {
 		rm_rf(staging);
-		strlist_free(&exes);
-		return -1;
+		goto install_cleanup;
 	}
 	if (mkdir_p(pkg_dir, 0755) < 0) {
 		perror("bolt: mkdir package");
 		rm_rf(staging);
-		strlist_free(&exes);
-		return -1;
+		goto install_cleanup;
 	}
 	if (commit_slot_entry(staging, final_ver_dir, slot_exists) < 0) {
 		perror("bolt: commit package");
 		rm_rf(staging);
-		strlist_free(&exes);
-		return -1;
+		goto install_cleanup;
 	}
-	if (wire_package_links(paths, pkg, ver, opts->force) < 0) {
-		strlist_free(&exes);
-		return -1;
+	if (persist_install_filter(paths, pkg, opts) < 0 ||
+		wire_package_links(paths, pkg, ver, opts->force) < 0) {
+		goto install_cleanup;
 	}
 	printf(
-		"bolt: installed %s@%s [%s] (%zu executable%s:",
+		"bolt: installed %s@%s [%s] (%zu executable%s",
 		pkg,
 		ver,
 		target_kind_str(kind),
 		exes.count,
 		exes.count == 1 ? "" : "s"
 	);
-	for (size_t i = 0; i < exes.count; i++) printf(" %s", exes.items[i]);
+	if (exes.count > 0) {
+		printf(":");
+		for (size_t i = 0; i < exes.count; i++) printf(" %s", exes.items[i]);
+	}
+	if (hidden_exes.count > 0) printf("; %zu filtered", hidden_exes.count);
 	printf(")\n");
+	irc = 0;
+install_cleanup:
+	filter_free(&eff_flt);
+	strlist_free(&all_exes);
 	strlist_free(&exes);
-	return 0;
+	strlist_free(&hidden_exes);
+	return irc;
 }
 

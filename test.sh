@@ -283,4 +283,79 @@ assert items["localtool"]["linked_to"].endswith("/work/local-build")
 assert items["localtool"]["binaries"] == ["localtool"]
 '
 
+echo "==> 14. Testing binary filtering (--no-shadow, --exclude, --only, persistence & bundled lookups)"
+SYSBIN="$WORK/sysbin"
+mkdir -p "$SYSBIN"
+printf '#!/bin/sh\necho system-clang\n' > "$SYSBIN/clang"
+printf '#!/bin/sh\necho system-lld\n' > "$SYSBIN/ld.lld"
+chmod 0755 "$SYSBIN/clang" "$SYSBIN/ld.lld"
+
+SWIFTSRC="$WORK/swift-src/swift-6.4.3"
+mkdir -p "$SWIFTSRC/bin" "$SWIFTSRC/share/man/man1"
+printf '#!/bin/sh\necho bundled-swift-clang-6.4.3\n' > "$SWIFTSRC/bin/clang"
+printf '#!/bin/sh\necho bundled-clangxx\n' > "$SWIFTSRC/bin/clang++"
+printf '#!/bin/sh\necho bundled-lld\n' > "$SWIFTSRC/bin/ld.lld"
+printf '#!/bin/sh\necho bundled-ar\n' > "$SWIFTSRC/bin/llvm-ar"
+printf '#!/bin/sh\necho swiftc-ok\n' > "$SWIFTSRC/bin/swiftc"
+printf '#!/bin/sh\necho lsp-ok\n' > "$SWIFTSRC/bin/sourcekit-lsp"
+# Mock swift driver that invokes its adjacent bundled clang via /proc/self/exe (readlink -f "$0")
+cat > "$SWIFTSRC/bin/swift" << 'EOF'
+#!/bin/sh
+SELF_DIR="$(dirname "$(readlink -f "$0")")"
+echo "swift->$( "$SELF_DIR/clang" )"
+EOF
+chmod 0755 "$SWIFTSRC/bin/"*
+printf '.TH SWIFT 1\n' > "$SWIFTSRC/share/man/man1/swift.1"
+printf '.TH CLANG 1\n' > "$SWIFTSRC/share/man/man1/clang.1"
+tar -czf "$WORK/swift-6.4.3-linux-x86_64.tar.gz" -C "$WORK/swift-src" swift-6.4.3
+
+# 14a. Unfiltered install initially exposes bundled clang
+"$BOLT" -r "$ROOT" "$WORK/swift-6.4.3-linux-x86_64.tar.gz"
+[ -L "$ROOT/bin/clang" ] || fail "unfiltered swift should initially link bin/clang"
+[ -L "$ROOT/share/man/man1/clang.1" ] || fail "unfiltered swift should initially link clang.1"
+
+# 14b. Live post-install --no-shadow hides supplementary binaries already on system PATH
+#      even when $ROOT/bin is already prepended to PATH!
+PATH="$ROOT/bin:$SYSBIN:$PATH" "$BOLT" -r "$ROOT" filter swift --no-shadow
+[ ! -e "$ROOT/bin/clang" ] || fail "--no-shadow did not unlink bin/clang"
+[ ! -e "$ROOT/bin/ld.lld" ] || fail "--no-shadow did not unlink bin/ld.lld"
+[ ! -e "$ROOT/share/man/man1/clang.1" ] || fail "--no-shadow did not unlink man1/clang.1"
+[ -L "$ROOT/bin/swift" ] || fail "--no-shadow unlinked swift"
+[ -L "$ROOT/share/man/man1/swift.1" ] || fail "--no-shadow unlinked swift.1"
+assert_eq "$(PATH="$ROOT/bin:$SYSBIN:$PATH" clang)" "system-clang" "system clang restored on PATH"
+assert_eq "$("$ROOT/bin/swift")" "swift->bundled-swift-clang-6.4.3" "swift still finds adjacent bundled clang"
+
+# 14c. Glob --exclude and --only filtering + typo guard
+"$BOLT" -r "$ROOT" filter swift --exclude 'clang*,*lld*,llvm-*'
+[ ! -e "$ROOT/bin/clang++" ] || fail "--exclude did not hide clang++"
+[ ! -e "$ROOT/bin/llvm-ar" ] || fail "--exclude did not hide llvm-ar"
+[ -L "$ROOT/bin/sourcekit-lsp" ] || fail "--exclude hid sourcekit-lsp"
+
+"$BOLT" -r "$ROOT" filter swift --only 'swift,swiftc'
+[ ! -e "$ROOT/bin/sourcekit-lsp" ] || fail "--only did not hide sourcekit-lsp"
+[ -L "$ROOT/bin/swift" ] && [ -L "$ROOT/bin/swiftc" ] || fail "--only hid swift/swiftc"
+"$BOLT" -r "$ROOT" info swift | grep -q "filter:   only=swift,swiftc" || fail "bolt info missing filter line"
+"$BOLT" -r "$ROOT" info swift | grep -q "filtered: clang clang++ ld.lld llvm-ar sourcekit-lsp" || fail "bolt info missing filtered list"
+
+if "$BOLT" -r "$ROOT" filter swift --only 'swfit*' 2>/dev/null; then
+	fail "0-match filter typo should have failed without --force"
+fi
+[ -L "$ROOT/bin/swift" ] || fail "failed filter mutated active links"
+
+# 14d. Filter persists automatically when installing a new version of the same package
+printf '#!/bin/sh\necho bundled-swift-clang-6.5.0\n' > "$SWIFTSRC/bin/clang"
+chmod 0755 "$SWIFTSRC/bin/clang"
+tar -czf "$WORK/swift-6.5.0-linux-x86_64.tar.gz" -C "$WORK/swift-src" swift-6.4.3
+"$BOLT" -r "$ROOT" "$WORK/swift-6.5.0-linux-x86_64.tar.gz"
+[ ! -e "$ROOT/bin/clang" ] || fail "saved package filter did not persist to 6.5.0 upgrade"
+assert_eq "$("$ROOT/bin/swift")" "swift->bundled-swift-clang-6.5.0" "6.5.0 swift uses 6.5.0 bundled clang"
+
+# 14e. --reset restores all binaries; versioned rm cleans up .bolt-filter
+"$BOLT" -r "$ROOT" filter swift --reset
+[ -L "$ROOT/bin/clang" ] && [ -L "$ROOT/bin/sourcekit-lsp" ] || fail "--reset did not re-expose all binaries"
+"$BOLT" -r "$ROOT" filter swift --only 'swift'
+"$BOLT" -r "$ROOT" rm swift 6.5.0
+"$BOLT" -r "$ROOT" rm swift 6.4.3
+[ ! -e "$ROOT/packages/swift" ] || fail "packages/swift directory not cleaned up after last version removed"
+
 echo "ALL TESTS PASSED!"

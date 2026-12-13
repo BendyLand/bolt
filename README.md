@@ -28,7 +28,7 @@ export MANPATH="$HOME/.local/share/bolt/share/man:${MANPATH:-}"
 You can even let `bolt` manage itself:
 
 ```bash
-./bolt ./bolt -v 0.1.1
+./bolt ./bolt -v 0.1.2
 ```
 
 ## Usage
@@ -50,9 +50,14 @@ bolt ./dist/mytool -n mytool -v 1.2.0
 
 # Symlink a local build directory in-place so rebuilds take effect immediately
 bolt --link ./build -n mytool -v dev
+
+# Filter fat toolchains (e.g. Swift bundling clang/lld/llvm) at install time:
+bolt ~/Downloads/swift-6.4.3.tar.gz --only 'swift*,sourcekit-lsp'
+bolt ~/Downloads/swift-6.4.3.tar.gz --exclude 'clang*,*lld*,llvm-*'
+bolt ~/Downloads/swift-6.4.3.tar.gz --no-shadow
 ```
 
-> **Path disambiguation:** If an argument contains `/` (e.g. `./list`) or exists on disk without colliding with a reserved subcommand (`list`, `export`, `use`, `rm`, `info`, `help`, `version`), `bolt` treats it as an install target.
+> **Path disambiguation:** If an argument contains `/` (e.g. `./list`) or exists on disk without colliding with a reserved subcommand (`list`, `export`, `filter`, `use`, `rm`, `info`, `help`, `version`), `bolt` treats it as an install target.
 
 ### Management Commands
 
@@ -69,6 +74,14 @@ bolt export --json   # structured JSON (versions, binaries, --link paths)
 
 # Show active version, physical location, all versions, binaries, and man pages
 bolt info nvim
+
+# Filter which binaries an already-installed package exposes on $PATH
+# (unexposed binaries remain intact inside packages/<pkg>/<ver>/bin/ for internal use)
+bolt filter swift                                  # inspect current filter & hidden binaries
+bolt filter swift --only 'swift*,sourcekit-lsp'    # whitelist globs
+bolt filter swift --exclude 'clang*,*lld*,llvm-*'  # blacklist globs
+bolt filter swift --no-shadow                      # hide supplementary binaries already on $PATH
+bolt filter swift --reset                          # clear filters and expose all binaries
 
 # Atomically switch the active version of a package
 bolt use nvim 0.10.4
@@ -87,6 +100,10 @@ bolt rm nvim
 | `-n`, `--name <name>` | Override inferred package name |
 | `-v`, `--version-tag <ver>` | Override inferred package version (defaults to filename version or file `mtime` `YYYY.MM.DD`) |
 | `-l`, `--link` | Symlink a local directory, binary, or script instead of copying |
+| `-o`, `--only <globs>` | Only expose binaries matching comma-separated globs (e.g. `'swift*,sourcekit-lsp'`) |
+| `-x`, `--exclude <globs>` | Hide binaries matching comma-separated globs (e.g. `'clang*,*lld*,llvm-*'`) |
+| `-S`, `--no-shadow` | Skip supplementary binaries that already exist elsewhere on `$PATH` (or belong to another `bolt` package) |
+| `--reset` | Clear saved package binary filters and expose all package executables |
 | `-f`, `--force` | Overwrite an existing `<pkg>@<ver>` slot or take ownership of a conflicting binary symlink |
 | `-a`, `--all` | Include inactive installed version slots in `bolt export` |
 | `-j`, `--json` | Emit structured JSON array in `bolt export` |

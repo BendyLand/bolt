@@ -330,13 +330,32 @@ int cmd_info(const bolt_paths_t* paths, const char* pkg)
 	bool has_active = (read_current_version(paths, pkg, active_ver, sizeof(active_ver)) == 0);
 	strlist_t vers;
 	strlist_t bins;
+	strlist_t all_exes;
+	strlist_t filtered;
 	strlist_t mans;
+	bin_filter_t flt;
 	strlist_init(&vers);
 	strlist_init(&bins);
+	strlist_init(&all_exes);
+	strlist_init(&filtered);
 	strlist_init(&mans);
+	filter_init(&flt);
+	filter_load(paths, pkg, &flt);
 	list_dir_tokens(pkg_dir, &vers);
 	collect_owned_bins(paths, pkg, &bins);
 	collect_owned_mans(paths, pkg, &mans);
+	if (has_active) {
+		char ver_dir[PATH_MAX];
+		bool has_bin_dir = false;
+		if (path_join(ver_dir, sizeof(ver_dir), pkg_dir, active_ver) == 0) {
+			discover_package_assets(ver_dir, &has_bin_dir, &all_exes, NULL);
+			for (size_t i = 0; i < all_exes.count; i++) {
+				if (!strlist_contains(&bins, all_exes.items[i])) {
+					strlist_push(&filtered, all_exes.items[i]);
+				}
+			}
+		}
+	}
 	printf("package:  %s\n", pkg);
 	printf("active:   %s\n", has_active ? active_ver : "(none)");
 	if (has_active) {
@@ -353,6 +372,11 @@ int cmd_info(const bolt_paths_t* paths, const char* pkg)
 		printf(" %s%s", vers.items[i], is_cur ? "*" : "");
 	}
 	printf("\n");
+	if (filter_is_active(&flt)) {
+		char fdesc[512];
+		filter_format(&flt, fdesc, sizeof(fdesc));
+		printf("filter:   %s\n", fdesc);
+	}
 	printf("binaries:");
 	if (bins.count == 0) {
 		printf(" (none)");
@@ -361,18 +385,56 @@ int cmd_info(const bolt_paths_t* paths, const char* pkg)
 		for (size_t i = 0; i < bins.count; i++) printf(" %s", bins.items[i]);
 	}
 	printf("\n");
+	if (filtered.count > 0) {
+		printf("filtered:");
+		for (size_t i = 0; i < filtered.count; i++) printf(" %s", filtered.items[i]);
+		printf("\n");
+	}
 	if (mans.count > 0) {
 		printf("manpages:");
 		for (size_t i = 0; i < mans.count; i++) printf(" %s", mans.items[i]);
 		printf("\n");
 	}
+	filter_free(&flt);
 	strlist_free(&vers);
 	strlist_free(&bins);
+	strlist_free(&all_exes);
+	strlist_free(&filtered);
 	strlist_free(&mans);
 	return 0;
 }
 
-int cmd_use(const bolt_paths_t* paths, const char* pkg, const char* ver, bool force)
+static int apply_filter_and_wire(
+	const bolt_paths_t* paths,
+	const char* pkg,
+	const char* ver,
+	const install_opts_t* opts
+)
+{
+	bin_filter_t prev_flt;
+	filter_init(&prev_flt);
+	filter_load(paths, pkg, &prev_flt);
+	int save_rc = opts->reset_filter ? filter_clear(paths, pkg) : filter_save(paths, pkg, &opts->filter);
+	if (save_rc < 0) {
+		perror("bolt: save filter");
+		filter_free(&prev_flt);
+		return -1;
+	}
+	if (wire_package_links(paths, pkg, ver, opts->force) < 0) {
+		filter_save(paths, pkg, &prev_flt);
+		filter_free(&prev_flt);
+		return -1;
+	}
+	filter_free(&prev_flt);
+	return 0;
+}
+
+int cmd_use(
+	const bolt_paths_t* paths,
+	const char* pkg,
+	const char* ver,
+	const install_opts_t* opts
+)
 {
 	if (!is_valid_token(pkg) || !is_valid_token(ver)) {
 		fprintf(stderr, "bolt: invalid package or version\n");
@@ -388,8 +450,126 @@ int cmd_use(const bolt_paths_t* paths, const char* pkg, const char* ver, bool fo
 		return -1;
 	}
 	if (bolt_ensure_dirs(paths) < 0) return -1;
-	if (wire_package_links(paths, pkg, ver, force) < 0) return -1;
+	if (opts->has_filter_opts || opts->reset_filter) {
+		if (apply_filter_and_wire(paths, pkg, ver, opts) < 0) return -1;
+	}
+	else {
+		if (wire_package_links(paths, pkg, ver, opts->force) < 0) return -1;
+	}
 	printf("bolt: active %s -> %s\n", pkg, ver);
+	return 0;
+}
+
+int cmd_filter(const bolt_paths_t* paths, const char* pkg, const install_opts_t* opts)
+{
+	if (!is_valid_token(pkg)) {
+		fprintf(stderr, "bolt: invalid package name '%s'\n", pkg);
+		return -1;
+	}
+	char pkg_dir[PATH_MAX];
+	struct stat st;
+	if (path_join(pkg_dir, sizeof(pkg_dir), paths->packages, pkg) < 0 || stat(pkg_dir, &st) < 0 ||
+		!S_ISDIR(st.st_mode)) {
+		fprintf(stderr, "bolt: package '%s' is not installed\n", pkg);
+		return -1;
+	}
+	char active_ver[128] = {0};
+	bool has_active = (read_current_version(paths, pkg, active_ver, sizeof(active_ver)) == 0);
+	/* Inspection mode: 'bolt filter <pkg>' */
+	if (!opts->has_filter_opts && !opts->reset_filter) {
+		bin_filter_t flt;
+		filter_init(&flt);
+		filter_load(paths, pkg, &flt);
+		char fdesc[512];
+		filter_format(&flt, fdesc, sizeof(fdesc));
+		strlist_t bins;
+		strlist_t all_exes;
+		strlist_t filtered;
+		strlist_init(&bins);
+		strlist_init(&all_exes);
+		strlist_init(&filtered);
+		collect_owned_bins(paths, pkg, &bins);
+		if (has_active) {
+			char ver_dir[PATH_MAX];
+			bool has_bin_dir = false;
+			if (path_join(ver_dir, sizeof(ver_dir), pkg_dir, active_ver) == 0) {
+				discover_package_assets(ver_dir, &has_bin_dir, &all_exes, NULL);
+				for (size_t i = 0; i < all_exes.count; i++) {
+					if (!strlist_contains(&bins, all_exes.items[i])) {
+						strlist_push(&filtered, all_exes.items[i]);
+					}
+				}
+			}
+		}
+		printf("package:  %s\n", pkg);
+		printf("filter:   %s\n", fdesc);
+		printf("exposed:");
+		if (bins.count == 0) printf("  (none)");
+		else {
+			printf(" ");
+			for (size_t i = 0; i < bins.count; i++) printf(" %s", bins.items[i]);
+		}
+		printf("\n");
+		printf("filtered:");
+		if (filtered.count == 0) printf(" (none)");
+		else {
+			for (size_t i = 0; i < filtered.count; i++) printf(" %s", filtered.items[i]);
+		}
+		printf("\n");
+		filter_free(&flt);
+		strlist_free(&bins);
+		strlist_free(&all_exes);
+		strlist_free(&filtered);
+		return 0;
+	}
+	/* Mutation mode */
+	if (bolt_ensure_dirs(paths) < 0) return -1;
+	if (!has_active) {
+		int rc = opts->reset_filter ? filter_clear(paths, pkg) : filter_save(paths, pkg, &opts->filter);
+		if (rc < 0) {
+			perror("bolt: save filter");
+			return -1;
+		}
+		printf("bolt: updated filter for %s (no active version)\n", pkg);
+		return 0;
+	}
+	if (apply_filter_and_wire(paths, pkg, active_ver, opts) < 0) return -1;
+	strlist_t bins;
+	strlist_t all_exes;
+	strlist_init(&bins);
+	strlist_init(&all_exes);
+	collect_owned_bins(paths, pkg, &bins);
+	char ver_dir[PATH_MAX];
+	bool has_bin_dir = false;
+	if (path_join(ver_dir, sizeof(ver_dir), pkg_dir, active_ver) == 0) {
+		discover_package_assets(ver_dir, &has_bin_dir, &all_exes, NULL);
+	}
+	size_t hidden_count = all_exes.count >= bins.count ? all_exes.count - bins.count : 0;
+	if (opts->reset_filter) {
+		printf(
+			"bolt: cleared filter for %s@%s (%zu executable%s exposed)\n",
+			pkg,
+			active_ver,
+			bins.count,
+			bins.count == 1 ? "" : "s"
+		);
+	}
+	else if (bins.count > 0 && bins.count <= 8) {
+		printf("bolt: filtered %s@%s (%zu exposed:", pkg, active_ver, bins.count);
+		for (size_t i = 0; i < bins.count; i++) printf(" %s", bins.items[i]);
+		printf("; %zu filtered)\n", hidden_count);
+	}
+	else {
+		printf(
+			"bolt: filtered %s@%s (%zu exposed; %zu filtered)\n",
+			pkg,
+			active_ver,
+			bins.count,
+			hidden_count
+		);
+	}
+	strlist_free(&bins);
+	strlist_free(&all_exes);
 	return 0;
 }
 
@@ -434,7 +614,7 @@ int cmd_rm(const bolt_paths_t* paths, const char* pkg, const char* ver)
 	list_dir_tokens(pkg_dir, &remaining);
 	if (remaining.count == 0) {
 		unwire_package_links(paths, pkg);
-		rmdir(pkg_dir);
+		rm_rf(pkg_dir);
 		printf("bolt: removed %s@%s (no versions remaining)\n", pkg, ver);
 	}
 	else if (was_active) {
