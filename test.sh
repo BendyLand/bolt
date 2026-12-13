@@ -130,17 +130,20 @@ assert_eq "$("$ROOT/bin/localtool")" "build-v1" "initial --link execution"
 printf '#!/bin/sh\necho build-v2\n' > "$WORK/local-build/bin/localtool"
 assert_eq "$("$ROOT/bin/localtool")" "build-v2" "live edit reflected via --link"
 
-echo "==> 6. Testing binary collision protection & clean staging rollback"
+echo "==> 6. Testing non-aborting binary collision fallback & prefixed aliases"
 mkdir -p "$WORK/impostor/bin"
-printf '#!/bin/sh\necho hijacked\n' > "$WORK/impostor/bin/nvim"
+printf '#!/bin/sh\necho impostor-nvim\n' > "$WORK/impostor/bin/nvim"
 chmod 0755 "$WORK/impostor/bin/nvim"
 tar -czf "$WORK/impostor-1.0.0.tar.gz" -C "$WORK" impostor
 
-if "$BOLT" -r "$ROOT" "$WORK/impostor-1.0.0.tar.gz" 2>/dev/null; then
-	fail "collision on bin/nvim should have failed without --force"
-fi
-assert_eq "$("$ROOT/bin/nvim")" "nvim-0.11.0-runtime-ok" "nvim not hijacked"
-[ -z "$(find "$ROOT/packages" -maxdepth 1 -name '.staging-*')" ] || fail "leftover staging dir"
+"$BOLT" -r "$ROOT" "$WORK/impostor-1.0.0.tar.gz"
+assert_eq "$("$ROOT/bin/nvim")" "nvim-0.11.0-runtime-ok" "incumbent nvim default preserved"
+assert_eq "$("$ROOT/bin/nvim-nvim")" "nvim-0.11.0-runtime-ok" "nvim-nvim specific alias wired"
+assert_eq "$("$ROOT/bin/impostor-nvim")" "impostor-nvim" "impostor-nvim specific alias wired"
+"$BOLT" -r "$ROOT" rm impostor
+[ ! -e "$ROOT/bin/nvim-nvim" ] || fail "nvim-nvim alias should be pruned once collision ends"
+[ ! -e "$ROOT/bin/impostor-nvim" ] || fail "impostor-nvim alias not cleaned up"
+assert_eq "$("$ROOT/bin/nvim")" "nvim-0.11.0-runtime-ok" "nvim still active after impostor removal"
 
 echo "==> 7. Testing natural strverscmp fallback (0.11.0 -> 0.10.4 over 0.9.0) & full removal"
 printf 'nvim-0.9.0-runtime-ok\n' > "$PKGSRC/share/nvim/runtime/version.txt"
@@ -357,5 +360,57 @@ assert_eq "$("$ROOT/bin/swift")" "swift->bundled-swift-clang-6.5.0" "6.5.0 swift
 "$BOLT" -r "$ROOT" rm swift 6.5.0
 "$BOLT" -r "$ROOT" rm swift 6.4.3
 [ ! -e "$ROOT/packages/swift" ] || fail "packages/swift directory not cleaned up after last version removed"
+
+echo "==> 15. Testing llvm + swift co-installation, 'bolt prefer', and automatic failover"
+LLVMSRC="$WORK/llvm-src/llvm-19.1.0"
+mkdir -p "$LLVMSRC/bin" "$LLVMSRC/share/man/man1"
+printf '#!/bin/sh\necho llvm-clang-19\n' > "$LLVMSRC/bin/clang"
+printf '#!/bin/sh\necho llvm-lldb-19\n' > "$LLVMSRC/bin/lldb"
+printf '#!/bin/sh\necho llvm-opt-19\n' > "$LLVMSRC/bin/opt"
+chmod 0755 "$LLVMSRC/bin/"*
+printf '.TH CLANG 1 "LLVM 19"\n' > "$LLVMSRC/share/man/man1/clang.1"
+tar -czf "$WORK/llvm-19.1.0-linux-x86_64.tar.gz" -C "$WORK/llvm-src" llvm-19.1.0
+
+SWCO="$WORK/swco-src/swift-6.4.3"
+mkdir -p "$SWCO/bin" "$SWCO/share/man/man1"
+printf '#!/bin/sh\necho swift-clang-6.4.3\n' > "$SWCO/bin/clang"
+printf '#!/bin/sh\necho swift-lldb-6.4.3\n' > "$SWCO/bin/lldb"
+printf '#!/bin/sh\necho swift-driver-6.4.3\n' > "$SWCO/bin/swift"
+chmod 0755 "$SWCO/bin/"*
+printf '.TH CLANG 1 "Swift 6.4.3"\n' > "$SWCO/share/man/man1/clang.1"
+printf '.TH SWIFT 1 "Swift 6.4.3"\n' > "$SWCO/share/man/man1/swift.1"
+tar -czf "$WORK/swift-6.4.3-coexist.tar.gz" -C "$WORK/swco-src" swift-6.4.3
+
+"$BOLT" -r "$ROOT" "$WORK/llvm-19.1.0-linux-x86_64.tar.gz"
+"$BOLT" -r "$ROOT" "$WORK/swift-6.4.3-coexist.tar.gz"
+
+# Both packages installed cleanly; llvm keeps default clang & lldb while prefixed aliases exist for both
+assert_eq "$("$ROOT/bin/clang")" "llvm-clang-19" "llvm keeps default clang"
+assert_eq "$("$ROOT/bin/lldb")" "llvm-lldb-19" "llvm keeps default lldb"
+assert_eq "$("$ROOT/bin/llvm-clang")" "llvm-clang-19" "llvm-clang alias works"
+assert_eq "$("$ROOT/bin/swift-clang")" "swift-clang-6.4.3" "swift-clang alias works"
+assert_eq "$("$ROOT/bin/swift")" "swift-driver-6.4.3" "non-colliding swift binary works"
+[ ! -e "$ROOT/bin/swift-swift" ] || fail "non-colliding binary should not create swift-swift clutter"
+assert_eq "$(readlink "$ROOT/share/man/man1/clang.1")" "../../../current/llvm/share/man/man1/clang.1" "clang.1 tracks llvm"
+
+# Granular per-binary preference: prefer swift only for lldb, keep llvm for clang!
+"$BOLT" -r "$ROOT" prefer swift lldb
+assert_eq "$("$ROOT/bin/lldb")" "swift-lldb-6.4.3" "lldb switched to swift"
+assert_eq "$("$ROOT/bin/llvm-lldb")" "llvm-lldb-19" "llvm-lldb still callable"
+assert_eq "$("$ROOT/bin/clang")" "llvm-clang-19" "clang stayed on llvm"
+"$BOLT" -r "$ROOT" prefer | grep -q "lldb.*-> swift" || fail "'bolt prefer' status output"
+
+# Package-wide preference: prefer swift for all its binaries (and manpages follow!)
+"$BOLT" -r "$ROOT" prefer swift
+assert_eq "$("$ROOT/bin/clang")" "swift-clang-6.4.3" "clang switched to swift"
+assert_eq "$(readlink "$ROOT/share/man/man1/clang.1")" "../../../current/swift/share/man/man1/clang.1" "clang.1 switched to swift"
+
+# Switch back to llvm, then remove llvm and verify swift automatically inherits default clang & prunes aliases
+"$BOLT" -r "$ROOT" prefer llvm
+assert_eq "$("$ROOT/bin/clang")" "llvm-clang-19" "clang switched back to llvm"
+"$BOLT" -r "$ROOT" rm llvm
+assert_eq "$("$ROOT/bin/clang")" "swift-clang-6.4.3" "swift automatically inherited default clang after llvm removal"
+[ ! -e "$ROOT/bin/swift-clang" ] || fail "swift-clang disambiguation alias should be pruned once sole provider"
+[ ! -e "$ROOT/bin/llvm-clang" ] || fail "llvm-clang not cleaned up"
 
 echo "ALL TESTS PASSED!"

@@ -13,6 +13,7 @@ static void print_usage(FILE* out)
 		"bolt %s - zero-registry binary & archive package manager\n\n"
 		"Usage:\n"
 		"  bolt [options] <target> [-n <name>] [-v <ver>] [--link] [-o <globs>] [-x <globs>] [-S]\n"
+		"  bolt [options] prefer [<pkg> [<bin>...]]\n"
 		"  bolt [options] filter <pkg> [-o <globs>] [-x <globs>] [-S|--no-shadow] [--reset]\n"
 		"  bolt [options] list [<pkg>]\n"
 		"  bolt [options] export [<pkg>] [-a|--all] [-j|--json]\n"
@@ -32,7 +33,7 @@ static void print_usage(FILE* out)
 		"  -x, --exclude <globs> Hide binaries matching comma-separated globs (e.g. 'clang*,*lld*,llvm-*')\n"
 		"  -S, --no-shadow       Skip supplementary binaries that already exist elsewhere on $PATH\n"
 		"      --reset           Clear package binary filters and expose all package executables\n"
-		"  -f, --force           Overwrite existing version slot or binary symlink owner\n"
+		"  -f, --force           Overwrite existing version slot or claim colliding default aliases\n"
 		"  -a, --all             Include inactive installed versions in 'bolt export'\n"
 		"  -j, --json            Output structured JSON in 'bolt export'\n"
 		"  -r, --root <dir>      Override bolt root (default: $BOLT_ROOT or ~/.local/share/bolt)\n"
@@ -45,8 +46,8 @@ static void print_usage(FILE* out)
 static bool is_reserved_subcommand(const char* arg)
 {
 	return strcmp(arg, "list") == 0 || strcmp(arg, "export") == 0 || strcmp(arg, "filter") == 0 ||
-		strcmp(arg, "use") == 0 || strcmp(arg, "rm") == 0 || strcmp(arg, "info") == 0 ||
-		strcmp(arg, "help") == 0 || strcmp(arg, "version") == 0;
+		strcmp(arg, "prefer") == 0 || strcmp(arg, "use") == 0 || strcmp(arg, "rm") == 0         ||
+		strcmp(arg, "info") == 0 || strcmp(arg, "help") == 0 || strcmp(arg, "version") == 0;
 }
 
 /*
@@ -73,15 +74,17 @@ int main(int argc, char** argv)
 	const char* root_override = NULL;
 	install_opts_t opts = {0};
 	export_opts_t exp_opts = {0};
+	strlist_t pos;
 	filter_init(&opts.filter);
+	strlist_init(&pos);
 	int exit_code = 1;
 	/* Collect positional arguments while parsing flags in any position */
-	const char* pos[16];
-	int npos = 0;
 	for (int i = 1; i < argc; i++) {
 		const char* a = argv[i];
 		if (strcmp(a, "--") == 0) {
-			for (int j = i + 1; j < argc && npos < 16; j++) pos[npos++] = argv[j];
+			for (int j = i + 1; j < argc; j++) {
+				if (strlist_push(&pos, argv[j]) < 0) goto done;
+			}
 			break;
 		}
 		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
@@ -166,9 +169,9 @@ int main(int argc, char** argv)
 			fprintf(stderr, "bolt: unknown option '%s'\n", a);
 			goto done;
 		}
-		if (npos < 16) pos[npos++] = a;
+		if (strlist_push(&pos, a) < 0) goto done;
 	}
-	if (npos == 0) {
+	if (pos.count == 0) {
 		print_usage(stderr);
 		goto done;
 	}
@@ -181,7 +184,7 @@ int main(int argc, char** argv)
 		fprintf(stderr, "bolt: failed to initialize root paths\n");
 		goto done;
 	}
-	const char* first = pos[0];
+	const char* first = pos.items[0];
 	bool is_target = should_route_as_target(first);
 	if ((exp_opts.all_versions || exp_opts.json) && (is_target || strcmp(first, "export") != 0)) {
 		fprintf(stderr, "bolt: --all and --json are only supported with 'bolt export'\n");
@@ -197,8 +200,8 @@ int main(int argc, char** argv)
 	}
 	/* 1. Target ingestion route */
 	if (is_target) {
-		if (npos > 1) {
-			fprintf(stderr, "bolt: unexpected extra argument '%s'\n", pos[1]);
+		if (pos.count > 1) {
+			fprintf(stderr, "bolt: unexpected extra argument '%s'\n", pos.items[1]);
 			goto done;
 		}
 		exit_code = bolt_install(&paths, first, &opts) == 0 ? 0 : 1;
@@ -216,58 +219,71 @@ int main(int argc, char** argv)
 		goto done;
 	}
 	if (strcmp(first, "list") == 0) {
-		if (npos > 2) {
+		if (pos.count > 2) {
 			fprintf(stderr, "usage: bolt list [<pkg>]\n");
 			goto done;
 		}
-		exit_code = cmd_list(&paths, npos == 2 ? pos[1] : NULL) == 0 ? 0 : 1;
+		exit_code = cmd_list(&paths, pos.count == 2 ? pos.items[1] : NULL) == 0 ? 0 : 1;
 		goto done;
 	}
 	if (strcmp(first, "export") == 0) {
-		if (npos > 2) {
+		if (pos.count > 2) {
 			fprintf(stderr, "usage: bolt export [<pkg>] [--all] [--json]\n");
 			goto done;
 		}
-		exit_code = cmd_export(&paths, npos == 2 ? pos[1] : NULL, &exp_opts) == 0 ? 0 : 1;
+		exit_code = cmd_export(&paths, pos.count == 2 ? pos.items[1] : NULL, &exp_opts) == 0 ? 0 : 1;
+		goto done;
+	}
+	if (strcmp(first, "prefer") == 0) {
+		if (pos.count == 1) {
+			exit_code = cmd_prefer(&paths, NULL, NULL, opts.force) == 0 ? 0 : 1;
+			goto done;
+		}
+		strlist_t pbins;
+		strlist_init(&pbins);
+		for (size_t i = 2; i < pos.count; i++) strlist_push(&pbins, pos.items[i]);
+		exit_code = cmd_prefer(&paths, pos.items[1], pbins.count > 0 ? &pbins : NULL, opts.force) == 0 ? 0 : 1;
+		strlist_free(&pbins);
 		goto done;
 	}
 	if (strcmp(first, "filter") == 0) {
-		if (npos != 2) {
+		if (pos.count != 2) {
 			fprintf(
 				stderr,
 				"usage: bolt filter <pkg> [--only <globs>] [--exclude <globs>] [--no-shadow] [--reset]\n"
 			);
 			goto done;
 		}
-		exit_code = cmd_filter(&paths, pos[1], &opts) == 0 ? 0 : 1;
+		exit_code = cmd_filter(&paths, pos.items[1], &opts) == 0 ? 0 : 1;
 		goto done;
 	}
 	if (strcmp(first, "info") == 0) {
-		if (npos != 2) {
+		if (pos.count != 2) {
 			fprintf(stderr, "usage: bolt info <pkg>\n");
 			goto done;
 		}
-		exit_code = cmd_info(&paths, pos[1]) == 0 ? 0 : 1;
+		exit_code = cmd_info(&paths, pos.items[1]) == 0 ? 0 : 1;
 		goto done;
 	}
 	if (strcmp(first, "use") == 0) {
-		if (npos != 3) {
+		if (pos.count != 3) {
 			fprintf(stderr, "usage: bolt use <pkg> <ver> [--force]\n");
 			goto done;
 		}
-		exit_code = cmd_use(&paths, pos[1], pos[2], &opts) == 0 ? 0 : 1;
+		exit_code = cmd_use(&paths, pos.items[1], pos.items[2], &opts) == 0 ? 0 : 1;
 		goto done;
 	}
 	if (strcmp(first, "rm") == 0) {
-		if (npos < 2 || npos > 3) {
+		if (pos.count < 2 || pos.count > 3) {
 			fprintf(stderr, "usage: bolt rm <pkg> [<ver>]\n");
 			goto done;
 		}
-		exit_code = cmd_rm(&paths, pos[1], npos == 3 ? pos[2] : NULL) == 0 ? 0 : 1;
+		exit_code = cmd_rm(&paths, pos.items[1], pos.count == 3 ? pos.items[2] : NULL) == 0 ? 0 : 1;
 		goto done;
 	}
 	fprintf(stderr, "bolt: target not found or unknown command '%s'\n", first);
 done:
+	strlist_free(&pos);
 	filter_free(&opts.filter);
 	return exit_code;
 }

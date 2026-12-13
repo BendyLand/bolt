@@ -351,42 +351,6 @@ static void ensure_staging_exec_perms(
 	}
 }
 
-static int check_bin_collisions(
-	const bolt_paths_t* paths,
-	const char* pkg,
-	const strlist_t* exes,
-	bool force
-)
-{
-	if (force) return 0;
-	for (size_t i = 0; i < exes->count; i++) {
-		char linkpath[PATH_MAX];
-		if (path_join(linkpath, sizeof(linkpath), paths->bin, exes->items[i]) < 0) return -1;
-		char owner[256];
-		int rc = read_bin_owner(linkpath, owner, sizeof(owner));
-		if (rc == 1 && strcmp(owner, pkg) != 0) {
-			fprintf(
-				stderr,
-				"bolt: binary collision on '%s' (already owned by package '%s'; use --force to override)\n",
-				exes->items[i],
-				owner
-			);
-			return -1;
-		}
-		else if (rc == 0) {
-			fprintf(
-				stderr,
-				"bolt: '%s' already exists in %s and is not managed by '%s' (use --force to override)\n",
-				exes->items[i],
-				paths->bin,
-				pkg
-			);
-			return -1;
-		}
-	}
-	return 0;
-}
-
 static bool symlink_matches(const char* linkpath, const char* expected_target)
 {
 	char actual[PATH_MAX];
@@ -396,27 +360,6 @@ static bool symlink_matches(const char* linkpath, const char* expected_target)
 	return strcmp(actual, expected_target) == 0;
 }
 
-static void prune_stale_bin_links(
-	const bolt_paths_t* paths,
-	const char* pkg,
-	const strlist_t* keep_exes
-)
-{
-	DIR* d = opendir(paths->bin);
-	if (!d) return;
-	struct dirent* de;
-	while ((de = readdir(d)) != NULL) {
-		if (de->d_name[0] == '.') continue;
-		char lpath[PATH_MAX];
-		if (path_join(lpath, sizeof(lpath), paths->bin, de->d_name) < 0) continue;
-		char owner[256];
-		if (read_bin_owner(lpath, owner, sizeof(owner)) == 1 && strcmp(owner, pkg) == 0) {
-			if (!keep_exes || !strlist_contains(keep_exes, de->d_name)) unlink(lpath);
-		}
-	}
-	closedir(d);
-}
-
 /* Extracts "man1/nvim.1" from "share/man/man1/nvim.1" or "man/man1/nvim.1" */
 
 static const char* man_rel_tail(const char* rel_man_path)
@@ -424,47 +367,6 @@ static const char* man_rel_tail(const char* rel_man_path)
 	if (strncmp(rel_man_path, "share/man/", 10) == 0) return rel_man_path + 10;
 	if (strncmp(rel_man_path, "man/", 4) == 0) return rel_man_path + 4;
 	return rel_man_path;
-}
-
-static void prune_stale_man_links(
-	const bolt_paths_t* paths,
-	const char* pkg,
-	const strlist_t* keep_tails
-)
-{
-	DIR* d = opendir(paths->man);
-	if (!d) return;
-	struct dirent* de;
-	while ((de = readdir(d)) != NULL) {
-		if (strncmp(de->d_name, "man", 3) != 0) continue;
-		char sect_dir[PATH_MAX];
-		if (path_join(sect_dir, sizeof(sect_dir), paths->man, de->d_name) < 0) continue;
-		DIR* sd = opendir(sect_dir);
-		if (!sd) continue;
-		struct dirent* fe;
-		while ((fe = readdir(sd)) != NULL) {
-			if (fe->d_name[0] == '.') continue;
-			char lpath[PATH_MAX];
-			if (path_join(lpath, sizeof(lpath), sect_dir, fe->d_name) < 0) continue;
-			char owner[256];
-			if (read_bin_owner(lpath, owner, sizeof(owner)) == 1 && strcmp(owner, pkg) == 0) {
-				char tail[PATH_MAX];
-				snprintf(tail, sizeof(tail), "%s/%s", de->d_name, fe->d_name);
-				if (!keep_tails || !strlist_contains(keep_tails, tail)) unlink(lpath);
-			}
-		}
-		closedir(sd);
-	}
-	closedir(d);
-}
-
-int unwire_package_links(const bolt_paths_t* paths, const char* pkg)
-{
-	prune_stale_bin_links(paths, pkg, NULL);
-	prune_stale_man_links(paths, pkg, NULL);
-	char cur_link[PATH_MAX];
-	if (path_join(cur_link, sizeof(cur_link), paths->current, pkg) == 0) unlink(cur_link);
-	return 0;
 }
 
 static void extract_man_stem(const char* rel_man_path, char* stem, size_t size)
@@ -485,10 +387,443 @@ static void extract_man_stem(const char* rel_man_path, char* stem, size_t size)
 	if (dot && dot > stem && isdigit((unsigned char)dot[1])) *dot = '\0';
 }
 
+void collect_pkg_bin_links(
+	const bolt_paths_t* paths,
+	const char* pkg,
+	strlist_t* direct_out,
+	strlist_t* alias_out
+)
+{
+	DIR* d = opendir(paths->bin);
+	if (!d) return;
+	struct dirent* de;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.') continue;
+		char lpath[PATH_MAX];
+		if (path_join(lpath, sizeof(lpath), paths->bin, de->d_name) < 0) continue;
+		char owner[256];
+		if (read_bin_owner(lpath, owner, sizeof(owner)) != 1 || strcmp(owner, pkg) != 0) continue;
+		char target[PATH_MAX];
+		ssize_t len = readlink(lpath, target, sizeof(target) - 1);
+		if (len < 0) continue;
+		target[len] = '\0';
+		const char* tbase = strrchr(target, '/');
+		tbase = tbase ? tbase + 1 : target;
+		if (strcmp(de->d_name, tbase) == 0) {
+			if (direct_out) strlist_push(direct_out, de->d_name);
+		}
+		else {
+			if (alias_out) strlist_push(alias_out, de->d_name);
+		}
+	}
+	closedir(d);
+	if (direct_out) strlist_sort(direct_out);
+	if (alias_out) strlist_sort(alias_out);
+}
+
+typedef struct
+{
+	char name[256];
+	char ver[128];
+	bool has_bin_dir;
+	strlist_t exes;
+	strlist_t hidden_exes;
+	strlist_t manpages;
+} active_pkg_t;
+
+static void free_active_pkgs(active_pkg_t* pkgs, size_t count)
+{
+	if (!pkgs) return;
+	for (size_t i = 0; i < count; i++) {
+		strlist_free(&pkgs[i].exes);
+		strlist_free(&pkgs[i].hidden_exes);
+		strlist_free(&pkgs[i].manpages);
+	}
+	free(pkgs);
+}
+
+static int find_strlist_idx(const strlist_t* list, const char* s)
+{
+	for (size_t i = 0; i < list->count; i++) {
+		if (strcmp(list->items[i], s) == 0) return (int)i;
+	}
+	return -1;
+}
+
+static int format_pkg_bin_target(
+	const active_pkg_t* p,
+	const char* exe,
+	char* buf,
+	size_t size
+)
+{
+	int n = p->has_bin_dir
+		? snprintf(buf, size, "../current/%s/bin/%s", p->name, exe)
+		: snprintf(buf, size, "../current/%s/%s", p->name, exe);
+	return (n > 0 && (size_t)n < size) ? 0 : -1;
+}
+
+/*
+ * Reconciles all symlinks in <root>/bin and <root>/share/man across every
+ * active package in <root>/current:
+ * - Sole-provider executables get <root>/bin/<exe>.
+ * - Multi-provider (colliding) executables keep their incumbent or preferred
+ *   owner on <root>/bin/<exe> AND expose <root>/bin/<pkg>-<exe> for every
+ *   provider so co-installed toolchains (e.g. llvm + swift) coexist cleanly.
+ * - Removing or filtering a package automatically promotes surviving providers
+ *   and prunes no-longer-needed <pkg>-<exe> disambiguation aliases.
+ */
+int reconcile_all_links(
+	const bolt_paths_t* paths,
+	const char* prefer_pkg,
+	const strlist_t* prefer_bins,
+	bool force
+)
+{
+	strlist_t cur_names;
+	strlist_init(&cur_names);
+	DIR* cd = opendir(paths->current);
+	if (cd) {
+		struct dirent* de;
+		while ((de = readdir(cd)) != NULL) {
+			if (de->d_name[0] == '.') continue;
+			if (strlist_push(&cur_names, de->d_name) < 0) {
+				closedir(cd);
+				strlist_free(&cur_names);
+				return -1;
+			}
+		}
+		closedir(cd);
+	}
+	else if (errno != ENOENT) {
+		return -1;
+	}
+	strlist_sort(&cur_names);
+	active_pkg_t* pkgs = NULL;
+	size_t npkgs = 0;
+	if (cur_names.count > 0) {
+		pkgs = (active_pkg_t*)calloc(cur_names.count, sizeof(active_pkg_t));
+		if (!pkgs) {
+			strlist_free(&cur_names);
+			return -1;
+		}
+	}
+	for (size_t i = 0; i < cur_names.count; i++) {
+		const char* pname = cur_names.items[i];
+		char ver[128];
+		char pkg_dir[PATH_MAX];
+		char ver_dir[PATH_MAX];
+		struct stat st;
+		if (read_current_version(paths, pname, ver, sizeof(ver)) < 0             ||
+			path_join(pkg_dir, sizeof(pkg_dir), paths->packages, pname) < 0      ||
+			path_join(ver_dir, sizeof(ver_dir), pkg_dir, ver) < 0                ||
+			stat(ver_dir, &st) < 0 || !S_ISDIR(st.st_mode)) {
+			continue;
+		}
+		active_pkg_t* p = &pkgs[npkgs];
+		snprintf(p->name, sizeof(p->name), "%s", pname);
+		snprintf(p->ver, sizeof(p->ver), "%s", ver);
+		strlist_init(&p->exes);
+		strlist_init(&p->hidden_exes);
+		strlist_init(&p->manpages);
+		strlist_t all_exes;
+		strlist_t raw_mans;
+		bin_filter_t flt;
+		strlist_init(&all_exes);
+		strlist_init(&raw_mans);
+		filter_init(&flt);
+		if (discover_package_assets(ver_dir, &p->has_bin_dir, &all_exes, &raw_mans) == 0 &&
+			filter_load(paths, pname, &flt) == 0) {
+			filter_apply(paths, pname, &flt, &all_exes, &p->exes, &p->hidden_exes);
+			for (size_t m = 0; m < raw_mans.count; m++) {
+				if (p->hidden_exes.count > 0) {
+					char stem[256];
+					extract_man_stem(raw_mans.items[m], stem, sizeof(stem));
+					if (strlist_contains(&p->hidden_exes, stem) &&
+						!strlist_contains(&p->exes, stem)) {
+						continue;
+					}
+				}
+				strlist_push(&p->manpages, raw_mans.items[m]);
+			}
+			npkgs++;
+		}
+		filter_free(&flt);
+		strlist_free(&all_exes);
+		strlist_free(&raw_mans);
+	}
+	strlist_free(&cur_names);
+	/* Build sorted set of unique exposed executable names */
+	strlist_t unique_exes;
+	strlist_init(&unique_exes);
+	for (size_t p = 0; p < npkgs; p++) {
+		for (size_t e = 0; e < pkgs[p].exes.count; e++) {
+			if (!strlist_contains(&unique_exes, pkgs[p].exes.items[e])) {
+				strlist_push(&unique_exes, pkgs[p].exes.items[e]);
+			}
+		}
+	}
+	strlist_sort(&unique_exes);
+	int* exe_winners = NULL;
+	size_t* providers = NULL;
+	if (unique_exes.count > 0) {
+		exe_winners = (int*)malloc(unique_exes.count * sizeof(int));
+	}
+	if (npkgs > 0) {
+		providers = (size_t*)malloc(npkgs * sizeof(size_t));
+	}
+	if ((unique_exes.count > 0 && !exe_winners) || (npkgs > 0 && !providers)) {
+		free(exe_winners);
+		free(providers);
+		strlist_free(&unique_exes);
+		free_active_pkgs(pkgs, npkgs);
+		return -1;
+	}
+	strlist_t desired_bins;
+	strlist_init(&desired_bins);
+	/* 1. Wire general front-end links and <pkg>-<exe> collision aliases */
+	for (size_t e = 0; e < unique_exes.count; e++) {
+		const char* exe = unique_exes.items[e];
+		size_t nprov = 0;
+		for (size_t p = 0; p < npkgs; p++) {
+			if (strlist_contains(&pkgs[p].exes, exe)) providers[nprov++] = p;
+		}
+		char bin_link[PATH_MAX];
+		if (path_join(bin_link, sizeof(bin_link), paths->bin, exe) < 0) {
+			exe_winners[e] = -1;
+			continue;
+		}
+		char cur_owner[256] = {0};
+		int orc = read_bin_owner(bin_link, cur_owner, sizeof(cur_owner));
+		bool blocked_unmanaged = (orc == 0 && !force);
+		int winner = -1;
+		if (!blocked_unmanaged) {
+			bool apply_prefer = (prefer_pkg != NULL) &&
+				(!prefer_bins || prefer_bins->count == 0 || strlist_contains(prefer_bins, exe));
+			if (apply_prefer) {
+				for (size_t k = 0; k < nprov; k++) {
+					if (strcmp(pkgs[providers[k]].name, prefer_pkg) == 0) {
+						winner = (int)providers[k];
+						break;
+					}
+				}
+			}
+			if (winner < 0 && orc == 1) {
+				/* Keep incumbent owner only if link actually targeted /<exe> (not an alias) */
+				char cur_target[PATH_MAX];
+				ssize_t tlen = readlink(bin_link, cur_target, sizeof(cur_target) - 1);
+				if (tlen > 0) {
+					cur_target[tlen] = '\0';
+					const char* tbase = strrchr(cur_target, '/');
+					tbase = tbase ? tbase + 1 : cur_target;
+					if (strcmp(tbase, exe) == 0) {
+						for (size_t k = 0; k < nprov; k++) {
+							if (strcmp(pkgs[providers[k]].name, cur_owner) == 0) {
+								winner = (int)providers[k];
+								break;
+							}
+						}
+					}
+				}
+			}
+			if (winner < 0) {
+				/* Prefer a package whose name matches <exe>, else first active provider */
+				for (size_t k = 0; k < nprov; k++) {
+					if (strcmp(pkgs[providers[k]].name, exe) == 0) {
+						winner = (int)providers[k];
+						break;
+					}
+				}
+				if (winner < 0 && nprov > 0) winner = (int)providers[0];
+			}
+		}
+		exe_winners[e] = winner;
+		if (winner >= 0) {
+			char target[PATH_MAX];
+			if (format_pkg_bin_target(&pkgs[winner], exe, target, sizeof(target)) == 0) {
+				if (!symlink_matches(bin_link, target)) {
+					if (symlink_atomic(target, bin_link) < 0) perror("bolt: symlink bin");
+				}
+				strlist_push(&desired_bins, exe);
+			}
+		}
+		if (nprov > 1 || blocked_unmanaged) {
+			for (size_t k = 0; k < nprov; k++) {
+				const active_pkg_t* p = &pkgs[providers[k]];
+				char alias[PATH_MAX];
+				int an = snprintf(alias, sizeof(alias), "%s-%s", p->name, exe);
+				if (an <= 0 || (size_t)an >= sizeof(alias)) continue;
+				/* Never clobber a real unprefixed binary or already-claimed link */
+				if (strlist_contains(&unique_exes, alias) ||
+					strlist_contains(&desired_bins, alias)) {
+					continue;
+				}
+				char alias_link[PATH_MAX];
+				if (path_join(alias_link, sizeof(alias_link), paths->bin, alias) < 0) continue;
+				char aowner[256];
+				if (read_bin_owner(alias_link, aowner, sizeof(aowner)) == 0 && !force) continue;
+				char target[PATH_MAX];
+				if (format_pkg_bin_target(p, exe, target, sizeof(target)) == 0) {
+					if (!symlink_matches(alias_link, target)) {
+						if (symlink_atomic(target, alias_link) < 0) perror("bolt: symlink alias");
+					}
+					strlist_push(&desired_bins, alias);
+				}
+			}
+		}
+	}
+	/* 2. Prune stale bolt-managed symlinks in <root>/bin */
+	DIR* bd = opendir(paths->bin);
+	if (bd) {
+		struct dirent* de;
+		while ((de = readdir(bd)) != NULL) {
+			if (de->d_name[0] == '.') continue;
+			char lpath[PATH_MAX];
+			if (path_join(lpath, sizeof(lpath), paths->bin, de->d_name) < 0) continue;
+			char owner[256];
+			if (read_bin_owner(lpath, owner, sizeof(owner)) == 1 &&
+				!strlist_contains(&desired_bins, de->d_name)) {
+				unlink(lpath);
+			}
+		}
+		closedir(bd);
+	}
+	/* 3. Reconcile manpages under <root>/share/man/manN */
+	strlist_t unique_man_tails;
+	strlist_t desired_man_tails;
+	strlist_init(&unique_man_tails);
+	strlist_init(&desired_man_tails);
+	for (size_t p = 0; p < npkgs; p++) {
+		for (size_t m = 0; m < pkgs[p].manpages.count; m++) {
+			const char* tail = man_rel_tail(pkgs[p].manpages.items[m]);
+			if (!strlist_contains(&unique_man_tails, tail)) {
+				strlist_push(&unique_man_tails, tail);
+			}
+		}
+	}
+	strlist_sort(&unique_man_tails);
+	for (size_t t = 0; t < unique_man_tails.count; t++) {
+		const char* tail = unique_man_tails.items[t];
+		char dst_link[PATH_MAX];
+		if (path_join(dst_link, sizeof(dst_link), paths->man, tail) < 0) continue;
+		char cur_owner[256] = {0};
+		int orc = read_bin_owner(dst_link, cur_owner, sizeof(cur_owner));
+		if (orc == 0 && !force) continue;
+		size_t nprov = 0;
+		for (size_t p = 0; p < npkgs; p++) {
+			for (size_t m = 0; m < pkgs[p].manpages.count; m++) {
+				if (strcmp(man_rel_tail(pkgs[p].manpages.items[m]), tail) == 0) {
+					providers[nprov++] = p;
+					break;
+				}
+			}
+		}
+		if (nprov == 0) continue;
+		char stem[256];
+		extract_man_stem(tail, stem, sizeof(stem));
+		int mwinner = -1;
+		/* Track whichever package owns the front-end binary for <stem> */
+		int exe_idx = find_strlist_idx(&unique_exes, stem);
+		if (exe_idx >= 0 && exe_winners[exe_idx] >= 0) {
+			for (size_t k = 0; k < nprov; k++) {
+				if ((int)providers[k] == exe_winners[exe_idx]) {
+					mwinner = exe_winners[exe_idx];
+					break;
+				}
+			}
+		}
+		if (mwinner < 0 && prefer_pkg != NULL &&
+			(!prefer_bins || prefer_bins->count == 0 || strlist_contains(prefer_bins, stem))) {
+			for (size_t k = 0; k < nprov; k++) {
+				if (strcmp(pkgs[providers[k]].name, prefer_pkg) == 0) {
+					mwinner = (int)providers[k];
+					break;
+				}
+			}
+		}
+		if (mwinner < 0 && orc == 1) {
+			for (size_t k = 0; k < nprov; k++) {
+				if (strcmp(pkgs[providers[k]].name, cur_owner) == 0) {
+					mwinner = (int)providers[k];
+					break;
+				}
+			}
+		}
+		if (mwinner < 0) mwinner = (int)providers[0];
+		const char* win_rel = NULL;
+		for (size_t m = 0; m < pkgs[mwinner].manpages.count; m++) {
+			if (strcmp(man_rel_tail(pkgs[mwinner].manpages.items[m]), tail) == 0) {
+				win_rel = pkgs[mwinner].manpages.items[m];
+				break;
+			}
+		}
+		if (!win_rel) continue;
+		char sect_dir[PATH_MAX];
+		snprintf(sect_dir, sizeof(sect_dir), "%s", dst_link);
+		char* slash = strrchr(sect_dir, '/');
+		if (slash) {
+			*slash = '\0';
+			mkdir_p(sect_dir, 0755);
+		}
+		char man_target[PATH_MAX];
+		int mn = snprintf(
+			man_target,
+			sizeof(man_target),
+			"../../../current/%s/%s",
+			pkgs[mwinner].name,
+			win_rel
+		);
+		if (mn > 0 && (size_t)mn < sizeof(man_target)) {
+			if (!symlink_matches(dst_link, man_target)) symlink_atomic(man_target, dst_link);
+			strlist_push(&desired_man_tails, tail);
+		}
+	}
+	/* 4. Prune stale bolt-managed symlinks in <root>/share/man/manN */
+	DIR* md = opendir(paths->man);
+	if (md) {
+		struct dirent* de;
+		while ((de = readdir(md)) != NULL) {
+			if (strncmp(de->d_name, "man", 3) != 0) continue;
+			char sect_dir[PATH_MAX];
+			if (path_join(sect_dir, sizeof(sect_dir), paths->man, de->d_name) < 0) continue;
+			DIR* sd = opendir(sect_dir);
+			if (!sd) continue;
+			struct dirent* fe;
+			while ((fe = readdir(sd)) != NULL) {
+				if (fe->d_name[0] == '.') continue;
+				char lpath[PATH_MAX];
+				if (path_join(lpath, sizeof(lpath), sect_dir, fe->d_name) < 0) continue;
+				char owner[256];
+				if (read_bin_owner(lpath, owner, sizeof(owner)) == 1) {
+					char tail[PATH_MAX];
+					snprintf(tail, sizeof(tail), "%s/%s", de->d_name, fe->d_name);
+					if (!strlist_contains(&desired_man_tails, tail)) unlink(lpath);
+				}
+			}
+			closedir(sd);
+		}
+		closedir(md);
+	}
+	strlist_free(&unique_man_tails);
+	strlist_free(&desired_man_tails);
+	strlist_free(&desired_bins);
+	strlist_free(&unique_exes);
+	free(exe_winners);
+	free(providers);
+	free_active_pkgs(pkgs, npkgs);
+	return 0;
+}
+
+int unwire_package_links(const bolt_paths_t* paths, const char* pkg)
+{
+	char cur_link[PATH_MAX];
+	if (path_join(cur_link, sizeof(cur_link), paths->current, pkg) == 0) unlink(cur_link);
+	return reconcile_all_links(paths, NULL, NULL, false);
+}
+
 /*
  * Atomically points current/<pkg> -> ../packages/<pkg>/<ver> and reconciles
- * bin/ and share/man/ symlinks. Existing bin/ symlinks that already point
- * through ../current/<pkg>/... are left untouched for O(1) version switches.
+ * bin/ and share/man/ symlinks across all installed packages.
  */
 int wire_package_links(const bolt_paths_t* paths, const char* pkg, const char* ver, bool force)
 {
@@ -501,24 +836,18 @@ int wire_package_links(const bolt_paths_t* paths, const char* pkg, const char* v
 	bool has_bin_dir = false;
 	strlist_t all_exes;
 	strlist_t exes;
-	strlist_t hidden_exes;
-	strlist_t manpages;
-	strlist_t man_tails;
 	bin_filter_t flt;
 	strlist_init(&all_exes);
 	strlist_init(&exes);
-	strlist_init(&hidden_exes);
-	strlist_init(&manpages);
-	strlist_init(&man_tails);
 	filter_init(&flt);
 	int rc = -1;
-	if (discover_package_assets(ver_dir, &has_bin_dir, &all_exes, &manpages) < 0) goto cleanup;
+	if (discover_package_assets(ver_dir, &has_bin_dir, &all_exes, NULL) < 0) goto cleanup;
 	if (all_exes.count == 0) {
 		fprintf(stderr, "bolt: no executables found in %s@%s\n", pkg, ver);
 		goto cleanup;
 	}
 	if (filter_load(paths, pkg, &flt) < 0 ||
-		filter_apply(paths, pkg, &flt, &all_exes, &exes, &hidden_exes) < 0) {
+		filter_apply(paths, pkg, &flt, &all_exes, &exes, NULL) < 0) {
 		goto cleanup;
 	}
 	if (exes.count == 0 && !force) {
@@ -531,8 +860,6 @@ int wire_package_links(const bolt_paths_t* paths, const char* pkg, const char* v
 		);
 		goto cleanup;
 	}
-	if (check_bin_collisions(paths, pkg, &exes, force) < 0) goto cleanup;
-	/* 1. Flip current/<pkg> -> ../packages/<pkg>/<ver> atomically */
 	char cur_link[PATH_MAX];
 	char cur_target[PATH_MAX];
 	if (path_join(cur_link, sizeof(cur_link), paths->current, pkg) < 0 ||
@@ -544,62 +871,12 @@ int wire_package_links(const bolt_paths_t* paths, const char* pkg, const char* v
 		perror("bolt: symlink current");
 		goto cleanup;
 	}
-	/* 2. Ensure bin/<exe> -> ../current/<pkg>/[bin/]<exe> */
-	for (size_t i = 0; i < exes.count; i++) {
-		char bin_link[PATH_MAX];
-		char bin_target[PATH_MAX];
-		if (path_join(bin_link, sizeof(bin_link), paths->bin, exes.items[i]) < 0) continue;
-		int n = has_bin_dir ? snprintf(bin_target, sizeof(bin_target), "../current/%s/bin/%s", pkg, exes.items[i]) : snprintf(
-			bin_target,
-			sizeof(bin_target),
-			"../current/%s/%s",
-			pkg,
-			exes.items[i]
-		);
-		if (n < 0 || (size_t)n >= sizeof(bin_target)) continue;
-		if (!symlink_matches(bin_link, bin_target)) {
-			if (symlink_atomic(bin_target, bin_link) < 0) perror("bolt: symlink bin");
-		}
-	}
-	/* 3. Remove any bin/ links owned by <pkg> that disappeared or were filtered out */
-	prune_stale_bin_links(paths, pkg, &exes);
-	/* 4. Wire man pages under share/man/manN/<page> (skipping filtered-out binary stems) */
-	for (size_t i = 0; i < manpages.count; i++) {
-		const char* rel = manpages.items[i];
-		if (hidden_exes.count > 0) {
-			char stem[256];
-			extract_man_stem(rel, stem, sizeof(stem));
-			if (strlist_contains(&hidden_exes, stem) && !strlist_contains(&exes, stem)) continue;
-		}
-		const char* tail = man_rel_tail(rel);
-		strlist_push(&man_tails, tail);
-		char dst_link[PATH_MAX];
-		if (path_join(dst_link, sizeof(dst_link), paths->man, tail) < 0) continue;
-		/* Ensure share/man/manN directory exists */
-		char sect_dir[PATH_MAX];
-		snprintf(sect_dir, sizeof(sect_dir), "%s", dst_link);
-		char* slash = strrchr(sect_dir, '/');
-		if (slash) {
-			*slash = '\0';
-			mkdir_p(sect_dir, 0755);
-		}
-		char owner[256];
-		int orc = read_bin_owner(dst_link, owner, sizeof(owner));
-		if (!force && ((orc == 1 && strcmp(owner, pkg) != 0) || orc == 0)) continue;
-		char man_target[PATH_MAX];
-		int n = snprintf(man_target, sizeof(man_target), "../../../current/%s/%s", pkg, rel);
-		if (n < 0 || (size_t)n >= sizeof(man_target)) continue;
-		if (!symlink_matches(dst_link, man_target)) symlink_atomic(man_target, dst_link);
-	}
-	prune_stale_man_links(paths, pkg, &man_tails);
+	if (reconcile_all_links(paths, force ? pkg : NULL, NULL, force) < 0) goto cleanup;
 	rc = 0;
 cleanup:
 	filter_free(&flt);
 	strlist_free(&all_exes);
 	strlist_free(&exes);
-	strlist_free(&hidden_exes);
-	strlist_free(&manpages);
-	strlist_free(&man_tails);
 	return rc;
 }
 
@@ -729,7 +1006,6 @@ int bolt_install(const bolt_paths_t* paths, const char* target, const install_op
 			);
 			goto link_cleanup;
 		}
-		if (check_bin_collisions(paths, pkg, &exes, opts->force) < 0) goto link_cleanup;
 		if (mkdir_p(pkg_dir, 0755) < 0) {
 			perror("bolt: mkdir");
 			goto link_cleanup;
@@ -748,6 +1024,11 @@ int bolt_install(const bolt_paths_t* paths, const char* target, const install_op
 			wire_package_links(paths, pkg, ver, opts->force) < 0) {
 			goto link_cleanup;
 		}
+		strlist_t direct_bins;
+		strlist_init(&direct_bins);
+		collect_pkg_bin_links(paths, pkg, &direct_bins, NULL);
+		size_t aliased_count = exes.count > direct_bins.count ? exes.count - direct_bins.count : 0;
+		strlist_free(&direct_bins);
 		printf(
 			"bolt: linked %s@%s (%zu executable%s",
 			pkg,
@@ -755,8 +1036,17 @@ int bolt_install(const bolt_paths_t* paths, const char* target, const install_op
 			exes.count,
 			exes.count == 1 ? "" : "s"
 		);
+		if (aliased_count > 0) printf("; %zu aliased as %s-*", aliased_count, pkg);
 		if (hidden_exes.count > 0) printf("; %zu filtered", hidden_exes.count);
 		printf(") -> %s\n", abs_target);
+		if (aliased_count > 0) {
+			printf(
+				"bolt: note: %zu colliding binar%s kept existing default (run 'bolt prefer %s' to switch)\n",
+				aliased_count,
+				aliased_count == 1 ? "y" : "ies",
+				pkg
+			);
+		}
 		lrc = 0;
 link_cleanup:
 		filter_free(&eff_flt);
@@ -853,10 +1143,6 @@ link_cleanup:
 		rm_rf(staging);
 		goto install_cleanup;
 	}
-	if (check_bin_collisions(paths, pkg, &exes, opts->force) < 0) {
-		rm_rf(staging);
-		goto install_cleanup;
-	}
 	if (mkdir_p(pkg_dir, 0755) < 0) {
 		perror("bolt: mkdir package");
 		rm_rf(staging);
@@ -871,6 +1157,10 @@ link_cleanup:
 		wire_package_links(paths, pkg, ver, opts->force) < 0) {
 		goto install_cleanup;
 	}
+	strlist_t direct_bins;
+	strlist_init(&direct_bins);
+	collect_pkg_bin_links(paths, pkg, &direct_bins, NULL);
+	size_t aliased_count = exes.count > direct_bins.count ? exes.count - direct_bins.count : 0;
 	printf(
 		"bolt: installed %s@%s [%s] (%zu executable%s",
 		pkg,
@@ -879,12 +1169,26 @@ link_cleanup:
 		exes.count,
 		exes.count == 1 ? "" : "s"
 	);
-	if (exes.count > 0) {
+	if (exes.count > 0 && exes.count <= 12) {
 		printf(":");
-		for (size_t i = 0; i < exes.count; i++) printf(" %s", exes.items[i]);
+		for (size_t i = 0; i < exes.count; i++) {
+			const char* exe = exes.items[i];
+			if (strlist_contains(&direct_bins, exe)) printf(" %s", exe);
+			else printf(" %s-%s", pkg, exe);
+		}
 	}
+	if (aliased_count > 0) printf("; %zu aliased", aliased_count);
 	if (hidden_exes.count > 0) printf("; %zu filtered", hidden_exes.count);
 	printf(")\n");
+	if (aliased_count > 0) {
+		printf(
+			"bolt: note: %zu colliding binar%s kept existing default (run 'bolt prefer %s' to switch)\n",
+			aliased_count,
+			aliased_count == 1 ? "y" : "ies",
+			pkg
+		);
+	}
+	strlist_free(&direct_bins);
 	irc = 0;
 install_cleanup:
 	filter_free(&eff_flt);

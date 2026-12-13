@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define BOLT_VERSION "0.1.2"
+#define BOLT_VERSION "0.1.3"
 
 typedef enum
 {
@@ -124,9 +124,22 @@ int discover_package_assets(
 );
 int wire_package_links(const bolt_paths_t* paths, const char* pkg, const char* ver, bool force);
 int unwire_package_links(const bolt_paths_t* paths, const char* pkg);
+int reconcile_all_links(
+	const bolt_paths_t* paths,
+	const char* prefer_pkg,
+	const strlist_t* prefer_bins,
+	bool force
+);
+void collect_pkg_bin_links(
+	const bolt_paths_t* paths,
+	const char* pkg,
+	strlist_t* direct_out,
+	strlist_t* alias_out
+);
 int cmd_list(const bolt_paths_t* paths, const char* filter_pkg);
 int cmd_export(const bolt_paths_t* paths, const char* filter_pkg, const export_opts_t* opts);
 int cmd_info(const bolt_paths_t* paths, const char* pkg);
+int cmd_prefer(const bolt_paths_t* paths, const char* pkg, const strlist_t* bins, bool force);
 int cmd_use(
 	const bolt_paths_t* paths,
 	const char* pkg,

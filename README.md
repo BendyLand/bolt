@@ -28,7 +28,7 @@ export MANPATH="$HOME/.local/share/bolt/share/man:${MANPATH:-}"
 You can even let `bolt` manage itself:
 
 ```bash
-./bolt ./bolt -v 0.1.2
+./bolt ./bolt -v 0.1.3
 ```
 
 ## Usage
@@ -36,9 +36,10 @@ You can even let `bolt` manage itself:
 File ingestion is the default action—no `install` subcommand needed:
 
 ```bash
-# Archives (.tar.gz, .tar.xz, .tar.zst, .zip, .7z, ...)
+# Archives (.tar.gz, .tar.xz, .tar.zst, .zip, .7z) & raw compressed binaries (.gz, .xz, .zst)
 bolt ~/Downloads/nvim-linux64-v0.11.0.tar.gz
 bolt ~/Downloads/zig-linux-x86_64-0.14.0.tar.xz
+bolt ~/Downloads/tree-sitter-linux-x64.gz
 
 # Standalone ELF binaries, AppImages, and #! scripts (chmod 0755 applied automatically)
 bolt ~/Downloads/jq-linux-amd64
@@ -57,7 +58,7 @@ bolt ~/Downloads/swift-6.4.3.tar.gz --exclude 'clang*,*lld*,llvm-*'
 bolt ~/Downloads/swift-6.4.3.tar.gz --no-shadow
 ```
 
-> **Path disambiguation:** If an argument contains `/` (e.g. `./list`) or exists on disk without colliding with a reserved subcommand (`list`, `export`, `filter`, `use`, `rm`, `info`, `help`, `version`), `bolt` treats it as an install target.
+> **Path disambiguation:** If an argument contains `/` (e.g. `./list`) or exists on disk without colliding with a reserved subcommand (`list`, `export`, `filter`, `prefer`, `use`, `rm`, `info`, `help`, `version`), `bolt` treats it as an install target.
 
 ### Management Commands
 
@@ -72,8 +73,13 @@ bolt export > bolt-packages.txt
 bolt export --all    # include inactive installed versions
 bolt export --json   # structured JSON (versions, binaries, --link paths)
 
-# Show active version, physical location, all versions, binaries, and man pages
+# Show active version, physical location, all versions, binaries, aliases, and man pages
 bolt info nvim
+
+# Inspect or switch which package owns shared binaries (e.g. llvm + swift both ship clang & lldb)
+bolt prefer                      # list colliding binaries, active default owner, and <pkg>-<bin> aliases
+bolt prefer llvm                 # prefer llvm for all shared binaries it provides
+bolt prefer swift lldb           # prefer swift specifically for 'lldb' while keeping llvm for 'clang'
 
 # Filter which binaries an already-installed package exposes on $PATH
 # (unexposed binaries remain intact inside packages/<pkg>/<ver>/bin/ for internal use)
@@ -104,7 +110,7 @@ bolt rm nvim
 | `-x`, `--exclude <globs>` | Hide binaries matching comma-separated globs (e.g. `'clang*,*lld*,llvm-*'`) |
 | `-S`, `--no-shadow` | Skip supplementary binaries that already exist elsewhere on `$PATH` (or belong to another `bolt` package) |
 | `--reset` | Clear saved package binary filters and expose all package executables |
-| `-f`, `--force` | Overwrite an existing `<pkg>@<ver>` slot or take ownership of a conflicting binary symlink |
+| `-f`, `--force` | Overwrite an existing `<pkg>@<ver>` slot or claim colliding default binary aliases on install |
 | `-a`, `--all` | Include inactive installed version slots in `bolt export` |
 | `-j`, `--json` | Emit structured JSON array in `bolt export` |
 | `-r`, `--root <dir>` | Override root directory for this invocation |
@@ -124,9 +130,26 @@ Instead of trusting file extensions, `bolt` inspects `stat()` and the first 64 b
 - **Directory (`S_ISDIR`)**: Scans `bin/` (or top-level executables when no `bin/` directory exists) and copies or `--link`s into a version slot.
 - **ELF (`\x7fELF`)**: Inspects ELF headers and program headers (`PT_INTERP` / `DF_1_PIE` vs `DT_SONAME`) to accept executables and PIEs while rejecting bare `.so` shared libraries and `.o` objects.
 - **Script (`#!`)**: Validates the shebang interpreter path and sets `0755`.
-- **Archive**: Streams extraction via `libarchive` into `packages/.staging-<pid>` on the same filesystem, strips redundant single top-level wrapper folders, filters out internal `libexec/` helpers and `.so` files, checks for binary collisions in `bin/`, and atomically renames into place.
+- **Archive**: Streams extraction via `libarchive` into `packages/.staging-<pid>` on the same filesystem, strips redundant single top-level wrapper folders, filters out internal `libexec/` helpers and `.so` files, atomically renames into place, and reconciles symlinks.
 
-### 2. Two-Hop Symlink Layout
+### 2. Overlapping Toolchains: `prefer` vs. `filter`
+Fat bundles like `swift` often ship an entire copy of `clang`, `lld`, `lldb`, and `llvm-*` inside `bin/`. `bolt` gives you two ways to handle overlap without wrapper scripts or removing packages:
+
+- **Coexist & switch defaults (`bolt prefer`):** Installing `swift` alongside `llvm` succeeds automatically. The incumbent package keeps the general command while every colliding provider gets a `<pkg>-<bin>` alias:
+  ```text
+  ~/.local/share/bolt/bin/
+  ├── clang       -> ../current/llvm/bin/clang    # active default (switch with 'bolt prefer')
+  ├── llvm-clang  -> ../current/llvm/bin/clang    # explicit llvm binary
+  ├── swift-clang -> ../current/swift/bin/clang   # explicit swift binary
+  └── swift       -> ../current/swift/bin/swift   # non-colliding (no swift-swift clutter)
+  ```
+  - Prefixing `<pkg>-<bin>` (rather than suffixing) preserves both `/proc/self/exe` relative lookups and `argv[0]` multicall driver suffixes like `swift-clang++` and `swift-ld.lld`.
+  - Run `bolt prefer swift` to switch all shared defaults to `swift`, or `bolt prefer swift lldb` to switch only `lldb` while keeping `llvm` for `clang`. Colliding man pages (e.g. `man1/clang.1`) follow the active binary owner automatically.
+  - Uninstalling or filtering one provider automatically promotes the surviving package to the general command and prunes the `<pkg>-<bin>` links.
+
+- **Hide supplementary binaries (`bolt filter`):** When you don't want a bundle's extra binaries on `$PATH` at all (for example, so `clang` falls through to `/usr/bin/clang`), filter them at install time or post-install with `--only`, `--exclude`, or `--no-shadow`. Hidden executables remain intact with `0755` permissions inside `packages/<pkg>/<ver>/bin/` so internal toolchain calls still work, and rules persist across upgrades in `packages/<pkg>/.bolt-filter`.
+
+### 3. Two-Hop Symlink Layout
 
 ```text
 ~/.local/share/bolt/
