@@ -14,7 +14,7 @@ make
 make test
 ```
 
-(Or with `lash`: `lash build && lash test`.)
+(Or with [`lash`](https://github.com/BendyLand/lash): `lash build && lash test`.)
 
 ## Setup
 
@@ -28,7 +28,7 @@ export MANPATH="$HOME/.local/share/bolt/share/man:${MANPATH:-}"
 You can even let `bolt` manage itself:
 
 ```bash
-./bolt ./bolt -v 0.1.0
+./bolt ./bolt -v 0.1.1
 ```
 
 ## Usage

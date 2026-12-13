@@ -1,6 +1,6 @@
-/* clang-format off */
 #include "bolt.h"
-/* clang-format on */
+
+/* keep includes in this order */
 
 #include <dirent.h>
 #include <errno.h>
@@ -159,7 +159,7 @@ static bool read_slot_link_target(
 		char bin_path[PATH_MAX];
 		char exe_path[PATH_MAX];
 		if (path_join(bin_path, sizeof(bin_path), ver_dir, "bin") == 0 &&
-			path_join(exe_path, sizeof(exe_path), bin_path, pkg) == 0 &&
+			path_join(exe_path, sizeof(exe_path), bin_path, pkg) == 0  &&
 			lstat(exe_path, &st) == 0 && S_ISLNK(st.st_mode)) {
 			ssize_t len = readlink(exe_path, out, out_size - 1);
 			if (len > 0 && out[0] == '/') {
@@ -176,13 +176,27 @@ static void print_json_str(const char* s)
 	putchar('"');
 	for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
 		switch (*p) {
-		case '"':  fputs("\\\"", stdout); break;
-		case '\\': fputs("\\\\", stdout); break;
-		case '\b': fputs("\\b", stdout); break;
-		case '\f': fputs("\\f", stdout); break;
-		case '\n': fputs("\\n", stdout); break;
-		case '\r': fputs("\\r", stdout); break;
-		case '\t': fputs("\\t", stdout); break;
+		case '"':
+			fputs("\\\"", stdout);
+			break;
+		case '\\':
+			fputs("\\\\", stdout);
+			break;
+		case '\b':
+			fputs("\\b", stdout);
+			break;
+		case '\f':
+			fputs("\\f", stdout);
+			break;
+		case '\n':
+			fputs("\\n", stdout);
+			break;
+		case '\r':
+			fputs("\\r", stdout);
+			break;
+		case '\t':
+			fputs("\\t", stdout);
+			break;
 		default:
 			if (*p < 0x20) printf("\\u%04x", (unsigned int)*p);
 			else putchar(*p);
