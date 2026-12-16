@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,10 +73,16 @@ static int extract_archive_to_dir(
 	char raw_dest[PATH_MAX] = {0};
 	struct archive_entry* entry;
 	while (1) {
+		if (bolt_interrupted()) {
+			rc = -1;
+			break;
+		}
 		int r = archive_read_next_header(a, &entry);
 		if (r == ARCHIVE_EOF) break;
 		if (r < ARCHIVE_WARN) {
-			fprintf(stderr, "bolt: archive read error: %s\n", archive_error_string(a));
+			if (!bolt_interrupted()) {
+				fprintf(stderr, "bolt: archive read error: %s\n", archive_error_string(a));
+			}
 			rc = -1;
 			break;
 		}
@@ -141,15 +148,23 @@ static int extract_archive_to_dir(
 			size_t size;
 			la_int64_t offset;
 			while (1) {
+				if (bolt_interrupted()) {
+					rc = -1;
+					break;
+				}
 				int dr = archive_read_data_block(a, &buff, &size, &offset);
 				if (dr == ARCHIVE_EOF) break;
 				if (dr < ARCHIVE_WARN) {
-					fprintf(stderr, "bolt: archive data error: %s\n", archive_error_string(a));
+					if (!bolt_interrupted()) {
+						fprintf(stderr, "bolt: archive data error: %s\n", archive_error_string(a));
+					}
 					rc = -1;
 					break;
 				}
 				if (archive_write_data_block(ext, buff, size, offset) < ARCHIVE_WARN) {
-					fprintf(stderr, "bolt: disk write error: %s\n", archive_error_string(ext));
+					if (!bolt_interrupted()) {
+						fprintf(stderr, "bolt: disk write error: %s\n", archive_error_string(ext));
+					}
 					rc = -1;
 					break;
 				}
@@ -1064,6 +1079,7 @@ link_cleanup:
 		perror("bolt: mkdir staging");
 		return -1;
 	}
+	bolt_sigguard_begin();
 	int rc = 0;
 	if (kind == TARGET_ELF || kind == TARGET_SCRIPT) {
 		char stage_bin[PATH_MAX];
@@ -1100,8 +1116,19 @@ link_cleanup:
 			rc = -1;
 		}
 	}
-	if (rc < 0) {
+	if (rc < 0 || bolt_interrupted()) {
 		rm_rf(staging);
+		int sig = bolt_sigguard_end();
+		if (sig != 0) {
+			fprintf(stderr, "\nbolt: interrupted; cleaned up staging directory\n");
+			raise(sig);
+		}
+		return -1;
+	}
+	int early_sig = bolt_sigguard_end();
+	if (early_sig != 0) {
+		rm_rf(staging);
+		raise(early_sig);
 		return -1;
 	}
 	bool has_bin = false;

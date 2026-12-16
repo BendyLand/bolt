@@ -2,8 +2,10 @@
 
 /* keep includes in this order */
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -833,6 +835,302 @@ int cmd_rm(const bolt_paths_t* paths, const char* pkg, const char* ver)
 		printf("bolt: removed %s@%s\n", pkg, ver);
 	}
 	strlist_free(&remaining);
+	return 0;
+}
+
+static bool is_live_bolt_pid(pid_t pid)
+{
+	if (pid <= 0) return false;
+	if (pid == getpid()) return true;
+	if (kill(pid, 0) < 0 && errno == ESRCH) return false;
+	char comm_path[64];
+	snprintf(comm_path, sizeof(comm_path), "/proc/%d/comm", (int)pid);
+	FILE* fp = fopen(comm_path, "r");
+	if (!fp) {
+		/* Conservative fallback if /proc is unavailable */
+		return kill(pid, 0) == 0 || errno == EPERM;
+	}
+	char comm[64] = {0};
+	bool match = false;
+	if (fgets(comm, sizeof(comm), fp)) {
+		comm[strcspn(comm, "\r\n")] = '\0';
+		match = (strcmp(comm, "bolt") == 0);
+	}
+	fclose(fp);
+	return match;
+}
+
+/*
+ * Matches bolt internal temporary entries and extracts their creator PID
+ * (0 if no valid PID suffix is present).
+ */
+static bool match_temp_artifact(const char* name, pid_t* out_pid)
+{
+	static const char* const prefixes[] = {
+		".staging-unwrap-",
+		".staging-",
+		".link-tmp-",
+		".bolt-filter.tmp-",
+		".bolt-tmp-",
+	};
+	*out_pid = 0;
+	for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+		size_t plen = strlen(prefixes[i]);
+		if (strncmp(name, prefixes[i], plen) == 0) {
+			const char* p = name + plen;
+			long val = 0;
+			size_t digits = 0;
+			while (*p && isdigit((unsigned char)*p) && digits < 10) {
+				val = val * 10 + (*p - '0');
+				p++;
+				digits++;
+			}
+			if (digits > 0 && (*p == '\0' || *p == '-') && val > 0) {
+				*out_pid = (pid_t)val;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+typedef struct
+{
+	bool dry_run;
+	size_t items;
+	uint64_t bytes;
+	bool need_reconcile;
+} clean_ctx_t;
+
+static void record_clean_item(
+	clean_ctx_t* ctx,
+	const char* full_path,
+	const char* label,
+	const char* rel_display
+)
+{
+	uint64_t sz = path_disk_usage(full_path);
+	char sz_buf[64];
+	format_bytes(sz, sz_buf, sizeof(sz_buf));
+	if (ctx->dry_run) {
+		if (sz > 0) printf("bolt: would remove %s %s (%s)\n", label, rel_display, sz_buf);
+		else printf("bolt: would remove %s %s\n", label, rel_display);
+		ctx->items++;
+		ctx->bytes += sz;
+		return;
+	}
+	if (rm_rf(full_path) == 0) {
+		if (sz > 0) printf("bolt: removed %s %s (%s)\n", label, rel_display, sz_buf);
+		else printf("bolt: removed %s %s\n", label, rel_display);
+		ctx->items++;
+		ctx->bytes += sz;
+	}
+	else {
+		perror(full_path);
+	}
+}
+
+static void sweep_temp_entries_in_dir(
+	clean_ctx_t* ctx,
+	const char* dir_path,
+	const char* rel_prefix
+)
+{
+	DIR* d = opendir(dir_path);
+	if (!d) return;
+	strlist_t names;
+	strlist_init(&names);
+	struct dirent* de;
+	while ((de = readdir(d)) != NULL) {
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+		strlist_push(&names, de->d_name);
+	}
+	closedir(d);
+	strlist_sort(&names);
+	for (size_t i = 0; i < names.count; i++) {
+		const char* name = names.items[i];
+		pid_t pid = 0;
+		if (!match_temp_artifact(name, &pid)) continue;
+		char full[PATH_MAX];
+		char rel[PATH_MAX];
+		if (path_join(full, sizeof(full), dir_path, name) < 0 ||
+			path_join(rel, sizeof(rel), rel_prefix, name) < 0) {
+			continue;
+		}
+		if (pid > 0 && is_live_bolt_pid(pid)) {
+			printf("bolt: skipping active staging entry %s (pid %d running)\n", rel, (int)pid);
+			continue;
+		}
+		record_clean_item(ctx, full, "leftover staging/temp", rel);
+	}
+	strlist_free(&names);
+}
+
+int cmd_clean(const bolt_paths_t* paths, bool dry_run)
+{
+	clean_ctx_t ctx = {0};
+	ctx.dry_run = dry_run;
+	strlist_t removed_cur_pkgs;
+	strlist_init(&removed_cur_pkgs);
+	/* 1. Sweep packages/.staging-* and inspect packages/<pkg>/ slots */
+	sweep_temp_entries_in_dir(&ctx, paths->packages, "packages");
+	strlist_t pkgs;
+	strlist_init(&pkgs);
+	list_dir_tokens(paths->packages, &pkgs);
+	for (size_t i = 0; i < pkgs.count; i++) {
+		const char* pkg = pkgs.items[i];
+		char pkg_dir[PATH_MAX];
+		char pkg_rel[PATH_MAX];
+		if (path_join(pkg_dir, sizeof(pkg_dir), paths->packages, pkg) < 0 ||
+			path_join(pkg_rel, sizeof(pkg_rel), "packages", pkg) < 0) {
+			continue;
+		}
+		struct stat pst;
+		if (lstat(pkg_dir, &pst) < 0 || !S_ISDIR(pst.st_mode)) continue;
+		sweep_temp_entries_in_dir(&ctx, pkg_dir, pkg_rel);
+		/* Check version entries inside packages/<pkg>/ for broken --link slots */
+		strlist_t vers;
+		strlist_init(&vers);
+		list_dir_tokens(pkg_dir, &vers);
+		size_t valid_versions = 0;
+		for (size_t v = 0; v < vers.count; v++) {
+			char ver_path[PATH_MAX];
+			char ver_rel[PATH_MAX];
+			if (path_join(ver_path, sizeof(ver_path), pkg_dir, vers.items[v]) < 0 ||
+				path_join(ver_rel, sizeof(ver_rel), pkg_rel, vers.items[v]) < 0) {
+				continue;
+			}
+			struct stat lst;
+			struct stat tst;
+			if (lstat(ver_path, &lst) < 0) continue;
+			if (S_ISLNK(lst.st_mode) && (stat(ver_path, &tst) < 0 || !S_ISDIR(tst.st_mode))) {
+				record_clean_item(&ctx, ver_path, "broken --link slot", ver_rel);
+				ctx.need_reconcile = true;
+				continue;
+			}
+			if (stat(ver_path, &tst) == 0 && S_ISDIR(tst.st_mode)) valid_versions++;
+		}
+		strlist_free(&vers);
+		if (valid_versions == 0) {
+			record_clean_item(&ctx, pkg_dir, "orphaned package directory", pkg_rel);
+			ctx.need_reconcile = true;
+		}
+	}
+	strlist_free(&pkgs);
+	/* 2. Sweep current/.bolt-tmp-* and dangling current/<pkg> symlinks */
+	sweep_temp_entries_in_dir(&ctx, paths->current, "current");
+	strlist_t cur_entries;
+	strlist_init(&cur_entries);
+	list_dir_tokens(paths->current, &cur_entries);
+	for (size_t i = 0; i < cur_entries.count; i++) {
+		const char* pkg = cur_entries.items[i];
+		char cur_link[PATH_MAX];
+		char cur_rel[PATH_MAX];
+		if (path_join(cur_link, sizeof(cur_link), paths->current, pkg) < 0 ||
+			path_join(cur_rel, sizeof(cur_rel), "current", pkg) < 0) {
+			continue;
+		}
+		/* Check if target exists (or was flagged as broken --link slot in dry-run) */
+		struct stat tst;
+		bool broken = (stat(cur_link, &tst) < 0 || !S_ISDIR(tst.st_mode));
+		if (broken) {
+			record_clean_item(&ctx, cur_link, "dangling symlink", cur_rel);
+			strlist_push(&removed_cur_pkgs, pkg);
+			ctx.need_reconcile = true;
+		}
+	}
+	strlist_free(&cur_entries);
+	/* 3. Sweep bin/.bolt-tmp-* and dangling bolt-managed symlinks in bin/ */
+	sweep_temp_entries_in_dir(&ctx, paths->bin, "bin");
+	strlist_t bin_entries;
+	strlist_init(&bin_entries);
+	list_dir_tokens(paths->bin, &bin_entries);
+	for (size_t i = 0; i < bin_entries.count; i++) {
+		const char* bname = bin_entries.items[i];
+		char lpath[PATH_MAX];
+		char brel[PATH_MAX];
+		if (path_join(lpath, sizeof(lpath), paths->bin, bname) < 0 ||
+			path_join(brel, sizeof(brel), "bin", bname) < 0) {
+			continue;
+		}
+		char owner[256];
+		if (read_bin_owner(lpath, owner, sizeof(owner)) != 1) continue;
+		struct stat tst;
+		if (stat(lpath, &tst) < 0 || strlist_contains(&removed_cur_pkgs, owner)) {
+			record_clean_item(&ctx, lpath, "dangling symlink", brel);
+			ctx.need_reconcile = true;
+		}
+	}
+	strlist_free(&bin_entries);
+	/* 4. Sweep share/man/manN temp files, dangling links, and empty section dirs */
+	strlist_t man_sects;
+	strlist_init(&man_sects);
+	list_dir_tokens(paths->man, &man_sects);
+	for (size_t s = 0; s < man_sects.count; s++) {
+		const char* sect = man_sects.items[s];
+		if (strncmp(sect, "man", 3) != 0) continue;
+		char sect_dir[PATH_MAX];
+		char sect_rel[PATH_MAX];
+		if (path_join(sect_dir, sizeof(sect_dir), paths->man, sect) < 0 ||
+			path_join(sect_rel, sizeof(sect_rel), "share/man", sect) < 0) {
+			continue;
+		}
+		struct stat sst;
+		if (lstat(sect_dir, &sst) < 0 || !S_ISDIR(sst.st_mode)) continue;
+		sweep_temp_entries_in_dir(&ctx, sect_dir, sect_rel);
+		strlist_t pages;
+		strlist_init(&pages);
+		list_dir_tokens(sect_dir, &pages);
+		size_t kept_pages = 0;
+		for (size_t p = 0; p < pages.count; p++) {
+			char lpath[PATH_MAX];
+			char prel[PATH_MAX];
+			if (path_join(lpath, sizeof(lpath), sect_dir, pages.items[p]) < 0 ||
+				path_join(prel, sizeof(prel), sect_rel, pages.items[p]) < 0) {
+				continue;
+			}
+			char owner[256];
+			struct stat tst;
+			if (read_bin_owner(lpath, owner, sizeof(owner)) == 1 &&
+				(stat(lpath, &tst) < 0 || strlist_contains(&removed_cur_pkgs, owner))) {
+				record_clean_item(&ctx, lpath, "dangling symlink", prel);
+				ctx.need_reconcile = true;
+			}
+			else {
+				kept_pages++;
+			}
+		}
+		strlist_free(&pages);
+		if (kept_pages == 0 && !dry_run) rmdir(sect_dir);
+	}
+	strlist_free(&man_sects);
+	strlist_free(&removed_cur_pkgs);
+	if (!dry_run && ctx.need_reconcile) {
+		reconcile_all_links(paths, NULL, NULL, false);
+	}
+	if (ctx.items == 0) {
+		puts("bolt: nothing to clean");
+	}
+	else {
+		char total_buf[64];
+		format_bytes(ctx.bytes, total_buf, sizeof(total_buf));
+		if (dry_run) {
+			printf(
+				"bolt: dry run: %zu item%s (%s reclaimable)\n",
+				ctx.items,
+				ctx.items == 1 ? "" : "s",
+				total_buf
+			);
+		}
+		else {
+			printf(
+				"bolt: cleaned %zu item%s (%s reclaimed)\n",
+				ctx.items,
+				ctx.items == 1 ? "" : "s",
+				total_buf
+			);
+		}
+	}
 	return 0;
 }
 

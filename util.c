@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <pwd.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -199,12 +200,16 @@ int copy_file(const char* src, const char* dst, mode_t mode)
 	ssize_t r;
 	int rc = 0;
 	while ((r = read(in_fd, buf, sizeof(buf))) > 0) {
+		if (bolt_interrupted()) {
+			rc = -1;
+			break;
+		}
 		char* p = buf;
 		ssize_t rem = r;
 		while (rem > 0) {
 			ssize_t w = write(out_fd, p, (size_t)rem);
 			if (w < 0) {
-				if (errno == EINTR) continue;
+				if (errno == EINTR && !bolt_interrupted()) continue;
 				rc = -1;
 				break;
 			}
@@ -256,6 +261,94 @@ int copy_tree(const char* src, const char* dst)
 	}
 	/* Ignore FIFOs/sockets/devices */
 	return 0;
+}
+
+static volatile sig_atomic_t g_caught_sig = 0;
+static struct sigaction g_old_sigint;
+static struct sigaction g_old_sigterm;
+static bool g_installed_sigint = false;
+static bool g_installed_sigterm = false;
+
+static void bolt_sig_handler(int sig)
+{
+	if (!g_caught_sig) g_caught_sig = sig;
+}
+
+void bolt_sigguard_begin(void)
+{
+	g_caught_sig = 0;
+	g_installed_sigint = false;
+	g_installed_sigterm = false;
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = bolt_sig_handler;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = SA_RESETHAND;
+	if (sigaction(SIGINT, NULL, &g_old_sigint) == 0 && g_old_sigint.sa_handler != SIG_IGN) {
+		if (sigaction(SIGINT, &sa, NULL) == 0) g_installed_sigint = true;
+	}
+	if (sigaction(SIGTERM, NULL, &g_old_sigterm) == 0 && g_old_sigterm.sa_handler != SIG_IGN) {
+		if (sigaction(SIGTERM, &sa, NULL) == 0) g_installed_sigterm = true;
+	}
+}
+
+int bolt_sigguard_end(void)
+{
+	int sig = (int)g_caught_sig;
+	if (g_installed_sigint) {
+		sigaction(SIGINT, &g_old_sigint, NULL);
+		g_installed_sigint = false;
+	}
+	if (g_installed_sigterm) {
+		sigaction(SIGTERM, &g_old_sigterm, NULL);
+		g_installed_sigterm = false;
+	}
+	g_caught_sig = 0;
+	return sig;
+}
+
+bool bolt_interrupted(void)
+{
+	return g_caught_sig != 0;
+}
+
+uint64_t path_disk_usage(const char* path)
+{
+	struct stat st;
+	if (lstat(path, &st) < 0) return 0;
+	uint64_t total = (uint64_t)st.st_blocks * 512ULL;
+	if (!S_ISDIR(st.st_mode)) return total;
+	DIR* d = opendir(path);
+	if (!d) return total;
+	struct dirent* de;
+	while ((de = readdir(d)) != NULL) {
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+		char child[PATH_MAX];
+		if (path_join(child, sizeof(child), path, de->d_name) == 0) {
+			total += path_disk_usage(child);
+		}
+	}
+	closedir(d);
+	return total;
+}
+
+void format_bytes(uint64_t bytes, char* buf, size_t size)
+{
+	const double kib = 1024.0;
+	const double mib = 1024.0 * 1024.0;
+	const double gib = 1024.0 * 1024.0 * 1024.0;
+	if (bytes >= (uint64_t)gib) {
+		snprintf(buf, size, "%.2f GiB", (double)bytes / gib);
+	}
+	else if (bytes >= (uint64_t)mib) {
+		snprintf(buf, size, "%.1f MiB", (double)bytes / mib);
+	}
+	else if (bytes >= (uint64_t)kib) {
+		snprintf(buf, size, "%.1f KiB", (double)bytes / kib);
+	}
+	else {
+		snprintf(buf, size, "%llu B", (unsigned long long)bytes);
+	}
 }
 
 /*

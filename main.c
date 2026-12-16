@@ -19,6 +19,7 @@ static void print_usage(FILE* out)
 		"  bolt [options] export [<pkg>] [-a|--all] [-j|--json]\n"
 		"  bolt [options] use <pkg> <ver> [-f|--force]\n"
 		"  bolt [options] rm <pkg> [<ver>]\n"
+		"  bolt [options] clean [-d|--dry-run]\n"
 		"  bolt [options] info <pkg>\n\n"
 		"Targets:\n"
 		"  <archive>     Extract archive via libarchive, strip single root dir, slot & link\n"
@@ -36,6 +37,7 @@ static void print_usage(FILE* out)
 		"  -f, --force           Overwrite existing version slot or claim colliding default aliases\n"
 		"  -a, --all             Include inactive installed versions in 'bolt export'\n"
 		"  -j, --json            Output structured JSON in 'bolt export'\n"
+		"  -d, --dry-run         Preview items and space reclaimable by 'bolt clean'\n"
 		"  -r, --root <dir>      Override bolt root (default: $BOLT_ROOT or ~/.local/share/bolt)\n"
 		"  -h, --help            Show this help message\n"
 		"  -V, --version         Show bolt version\n",
@@ -47,7 +49,8 @@ static bool is_reserved_subcommand(const char* arg)
 {
 	return strcmp(arg, "list") == 0 || strcmp(arg, "export") == 0 || strcmp(arg, "filter") == 0 ||
 		strcmp(arg, "prefer") == 0 || strcmp(arg, "use") == 0 || strcmp(arg, "rm") == 0         ||
-		strcmp(arg, "info") == 0 || strcmp(arg, "help") == 0 || strcmp(arg, "version") == 0;
+		strcmp(arg, "clean") == 0 || strcmp(arg, "prune") == 0 || strcmp(arg, "info") == 0      ||
+		strcmp(arg, "help") == 0 || strcmp(arg, "version") == 0;
 }
 
 /*
@@ -74,6 +77,7 @@ int main(int argc, char** argv)
 	const char* root_override = NULL;
 	install_opts_t opts = {0};
 	export_opts_t exp_opts = {0};
+	bool dry_run = false;
 	strlist_t pos;
 	filter_init(&opts.filter);
 	strlist_init(&pos);
@@ -165,6 +169,10 @@ int main(int argc, char** argv)
 			exp_opts.json = true;
 			continue;
 		}
+		if (strcmp(a, "-d") == 0 || strcmp(a, "--dry-run") == 0) {
+			dry_run = true;
+			continue;
+		}
 		if (a[0] == '-' && a[1] != '\0') {
 			fprintf(stderr, "bolt: unknown option '%s'\n", a);
 			goto done;
@@ -188,6 +196,10 @@ int main(int argc, char** argv)
 	bool is_target = should_route_as_target(first);
 	if ((exp_opts.all_versions || exp_opts.json) && (is_target || strcmp(first, "export") != 0)) {
 		fprintf(stderr, "bolt: --all and --json are only supported with 'bolt export'\n");
+		goto done;
+	}
+	if (dry_run && (is_target || (strcmp(first, "clean") != 0 && strcmp(first, "prune") != 0))) {
+		fprintf(stderr, "bolt: --dry-run is only supported with 'bolt clean'\n");
 		goto done;
 	}
 	if ((opts.has_filter_opts || opts.reset_filter) && !is_target &&
@@ -279,6 +291,14 @@ int main(int argc, char** argv)
 			goto done;
 		}
 		exit_code = cmd_rm(&paths, pos.items[1], pos.count == 3 ? pos.items[2] : NULL) == 0 ? 0 : 1;
+		goto done;
+	}
+	if (strcmp(first, "clean") == 0 || strcmp(first, "prune") == 0) {
+		if (pos.count != 1) {
+			fprintf(stderr, "usage: bolt clean [--dry-run]\n");
+			goto done;
+		}
+		exit_code = cmd_clean(&paths, dry_run) == 0 ? 0 : 1;
 		goto done;
 	}
 	fprintf(stderr, "bolt: target not found or unknown command '%s'\n", first);

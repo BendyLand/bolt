@@ -413,4 +413,50 @@ assert_eq "$("$ROOT/bin/clang")" "swift-clang-6.4.3" "swift automatically inheri
 [ ! -e "$ROOT/bin/swift-clang" ] || fail "swift-clang disambiguation alias should be pruned once sole provider"
 [ ! -e "$ROOT/bin/llvm-clang" ] || fail "llvm-clang not cleaned up"
 
+echo "==> 16. Testing 'bolt clean' (dead .staging-*, recycled PIDs, broken --link, dangling links & --dry-run)"
+# 16a. Clean root initially reports nothing to clean and preserves inactive versions (odin@dev-2026.11)
+"$BOLT" -r "$ROOT" clean | grep -q "nothing to clean" || fail "expected nothing to clean on healthy root"
+[ -d "$ROOT/packages/odin/dev-2026.11" ] || fail "clean should never delete valid inactive versions"
+
+# 16b. Seed dead staging dirs (including read-only 0555 dir & recycled PID $$ shell which is not 'bolt'),
+#      dead .bolt-tmp symlinks, orphaned package dir, broken --link build dir, and dangling symlinks
+mkdir -p "$ROOT/packages/.staging-999999/ro-sub"
+dd if=/dev/zero of="$ROOT/packages/.staging-999999/ro-sub/payload.bin" bs=1024 count=64 2>/dev/null
+chmod 0555 "$ROOT/packages/.staging-999999/ro-sub" "$ROOT/packages/.staging-999999"
+
+# Recycled PID test: $$ is alive, but /proc/$$/comm is sh/dash/bash (NOT 'bolt'), so it MUST be cleaned!
+mkdir -p "$ROOT/packages/.staging-$$"
+printf 'recycled\n' > "$ROOT/packages/.staging-$$/junk"
+
+mkdir -p "$ROOT/packages/orphan_pkg"
+printf 'only ghost\n' > "$ROOT/packages/orphan_pkg/.bolt-filter"
+ln -s /nonexistent "$ROOT/current/.bolt-tmp-999999-ghost"
+ln -s ../packages/ghost/1.0.0 "$ROOT/current/ghost"
+ln -s ../current/ghost/bin/ghost "$ROOT/bin/ghost"
+
+mkdir -p "$WORK/ephemeral-build/bin"
+printf '#!/bin/sh\necho eph\n' > "$WORK/ephemeral-build/bin/ephtool"
+chmod 0755 "$WORK/ephemeral-build/bin/ephtool"
+"$BOLT" -r "$ROOT" --link "$WORK/ephemeral-build" -n ephtool -v dev
+rm -rf "$WORK/ephemeral-build"
+
+# Dry run previews without deleting
+"$BOLT" -r "$ROOT" clean --dry-run | grep -q "dry run:" || fail "clean --dry-run summary missing"
+[ -d "$ROOT/packages/.staging-999999" ] || fail "--dry-run deleted .staging-999999"
+
+# Real clean sweeps everything useless while leaving active & valid inactive packages intact
+"$BOLT" -r "$ROOT" clean | grep -q "cleaned " || fail "clean summary missing"
+[ ! -e "$ROOT/packages/.staging-999999" ] || fail ".staging-999999 not removed"
+[ ! -e "$ROOT/packages/.staging-$$" ] || fail "recycled-PID .staging-$$ not removed"
+[ ! -e "$ROOT/packages/orphan_pkg" ] || fail "orphaned package dir not removed"
+[ ! -e "$ROOT/packages/ephtool" ] || fail "broken --link package dir not removed"
+[ ! -L "$ROOT/current/ephtool" ] && [ ! -L "$ROOT/bin/ephtool" ] || fail "broken --link symlinks not removed"
+[ ! -L "$ROOT/current/ghost" ] && [ ! -L "$ROOT/bin/ghost" ] || fail "dangling ghost symlinks not removed"
+[ ! -L "$ROOT/current/.bolt-tmp-999999-ghost" ] || fail ".bolt-tmp symlink not removed"
+[ -d "$ROOT/packages/odin/dev-2026.11" ] || fail "inactive odin@dev-2026.11 was harmed by clean"
+assert_eq "$("$ROOT/bin/swift")" "swift-driver-6.4.3" "active packages unaffected by clean"
+
+# Second run is idempotent ('prune' alias also works)
+"$BOLT" -r "$ROOT" prune | grep -q "nothing to clean" || fail "second clean/prune should have nothing left"
+
 echo "ALL TESTS PASSED!"

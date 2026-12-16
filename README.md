@@ -28,7 +28,7 @@ export MANPATH="$HOME/.local/share/bolt/share/man:${MANPATH:-}"
 You can even let `bolt` manage itself:
 
 ```bash
-./bolt ./bolt -v 0.1.3
+./bolt ./bolt -v 0.1.4
 ```
 
 ## Usage
@@ -58,7 +58,7 @@ bolt ~/Downloads/swift-6.4.3.tar.gz --exclude 'clang*,*lld*,llvm-*'
 bolt ~/Downloads/swift-6.4.3.tar.gz --no-shadow
 ```
 
-> **Path disambiguation:** If an argument contains `/` (e.g. `./list`) or exists on disk without colliding with a reserved subcommand (`list`, `export`, `filter`, `prefer`, `use`, `rm`, `info`, `help`, `version`), `bolt` treats it as an install target.
+> **Path disambiguation:** If an argument contains `/` (e.g. `./list`) or exists on disk without colliding with a reserved subcommand (`list`, `export`, `filter`, `prefer`, `use`, `rm`, `clean`, `prune`, `info`, `help`, `version`), `bolt` treats it as an install target.
 
 ### Management Commands
 
@@ -97,6 +97,10 @@ bolt rm nvim 0.10.4
 
 # Remove a package and all of its versions and symlinks
 bolt rm nvim
+
+# Sweep leftover .staging-* dirs from interrupted runs, broken --link slots, and dangling symlinks
+bolt clean --dry-run
+bolt clean
 ```
 
 ## Options & Environment
@@ -113,6 +117,7 @@ bolt rm nvim
 | `-f`, `--force` | Overwrite an existing `<pkg>@<ver>` slot or claim colliding default binary aliases on install |
 | `-a`, `--all` | Include inactive installed version slots in `bolt export` |
 | `-j`, `--json` | Emit structured JSON array in `bolt export` |
+| `-d`, `--dry-run` | Preview items and disk space reclaimable by `bolt clean` without deleting |
 | `-r`, `--root <dir>` | Override root directory for this invocation |
 | `-h`, `--help` | Show usage help |
 | `-V`, `--version` | Print `bolt` version |

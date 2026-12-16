@@ -7,10 +7,11 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define BOLT_VERSION "0.1.3"
+#define BOLT_VERSION "0.1.4"
 
 typedef enum
 {
@@ -76,6 +77,11 @@ int mkdir_p(const char* path, mode_t mode);
 int rm_rf(const char* path);
 int copy_file(const char* src, const char* dst, mode_t mode);
 int copy_tree(const char* src, const char* dst);
+uint64_t path_disk_usage(const char* path);
+void format_bytes(uint64_t bytes, char* buf, size_t size);
+void bolt_sigguard_begin(void);
+int bolt_sigguard_end(void);
+bool bolt_interrupted(void);
 int symlink_atomic(const char* target, const char* linkpath);
 int read_bin_owner(const char* linkpath, char* owner_buf, size_t owner_size);
 int read_current_version(
@@ -148,6 +154,7 @@ int cmd_use(
 );
 int cmd_filter(const bolt_paths_t* paths, const char* pkg, const install_opts_t* opts);
 int cmd_rm(const bolt_paths_t* paths, const char* pkg, const char* ver);
+int cmd_clean(const bolt_paths_t* paths, bool dry_run);
 
 #endif /* BOLT_H */
 
