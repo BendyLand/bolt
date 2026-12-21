@@ -28,7 +28,7 @@ export MANPATH="$HOME/.local/share/bolt/share/man:${MANPATH:-}"
 You can even let `bolt` manage itself:
 
 ```bash
-./bolt ./bolt -v 0.1.4
+./bolt ./bolt -v 0.1.5
 ```
 
 ## Usage
@@ -63,9 +63,10 @@ bolt ~/Downloads/swift-6.4.3.tar.gz --no-shadow
 ### Management Commands
 
 ```bash
-# List all installed packages, versions (* = active), and exposed binaries
+# List all installed packages and versions (* = active)
 bolt list
 bolt list nvim
+bolt list -b         # include exposed binaries (--bins / --verbose)
 
 # Export active pkg@ver lines (like 'pip freeze'; silent when empty)
 bolt export
@@ -115,6 +116,7 @@ bolt clean
 | `-S`, `--no-shadow` | Skip supplementary binaries that already exist elsewhere on `$PATH` (or belong to another `bolt` package) |
 | `--reset` | Clear saved package binary filters and expose all package executables |
 | `-f`, `--force` | Overwrite an existing `<pkg>@<ver>` slot or claim colliding default binary aliases on install |
+| `-b`, `--bins`, `--verbose` | Include exposed binaries (`[bin: ...]`) in `bolt list` |
 | `-a`, `--all` | Include inactive installed version slots in `bolt export` |
 | `-j`, `--json` | Emit structured JSON array in `bolt export` |
 | `-d`, `--dry-run` | Preview items and disk space reclaimable by `bolt clean` without deleting |

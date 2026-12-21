@@ -29,5 +29,8 @@ test:
 	lash build
 	./test.sh
 
+release:
+	./build-release.sh
+
 clean:
 	rm -f "$BIN" ./*.o

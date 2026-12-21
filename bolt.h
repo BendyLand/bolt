@@ -11,7 +11,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define BOLT_VERSION "0.1.4"
+#define BOLT_VERSION "0.1.5"
 
 typedef enum
 {
@@ -83,6 +83,7 @@ void bolt_sigguard_begin(void);
 int bolt_sigguard_end(void);
 bool bolt_interrupted(void);
 int symlink_atomic(const char* target, const char* linkpath);
+int bolt_renameat2(int olddirfd, const char* oldpath, int newdirfd, const char* newpath, unsigned int flags);
 int read_bin_owner(const char* linkpath, char* owner_buf, size_t owner_size);
 int read_current_version(
 	const bolt_paths_t* paths,
@@ -142,7 +143,7 @@ void collect_pkg_bin_links(
 	strlist_t* direct_out,
 	strlist_t* alias_out
 );
-int cmd_list(const bolt_paths_t* paths, const char* filter_pkg);
+int cmd_list(const bolt_paths_t* paths, const char* filter_pkg, bool show_bins);
 int cmd_export(const bolt_paths_t* paths, const char* filter_pkg, const export_opts_t* opts);
 int cmd_info(const bolt_paths_t* paths, const char* pkg);
 int cmd_prefer(const bolt_paths_t* paths, const char* pkg, const strlist_t* bins, bool force);

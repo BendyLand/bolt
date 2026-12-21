@@ -1,2 +1,5 @@
 /bolt
 *.o
+/dist/
+/.release-cache/
+DESIGN.md

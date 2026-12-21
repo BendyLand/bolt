@@ -12,7 +12,7 @@ LDLIBS     := $(ARCHIVE_LIBS)
 SRCS := main.c util.c detect.c ingest.c commands.c
 OBJS := $(SRCS:.c=.o)
 
-.PHONY: all clean test
+.PHONY: all clean test release
 
 all: bolt
 
@@ -24,6 +24,9 @@ bolt: $(OBJS)
 
 test: bolt
 	./test.sh
+
+release:
+	./build-release.sh
 
 clean:
 	rm -f bolt $(OBJS)

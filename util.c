@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 void strlist_init(strlist_t* list)
@@ -351,6 +352,17 @@ void format_bytes(uint64_t bytes, char* buf, size_t size)
 	}
 }
 
+int bolt_renameat2(
+	int olddirfd,
+	const char* oldpath,
+	int newdirfd,
+	const char* newpath,
+	unsigned int flags
+)
+{
+	return (int)syscall(SYS_renameat2, olddirfd, oldpath, newdirfd, newpath, flags);
+}
+
 /*
  * Atomically create or replace a symlink at linkpath -> target by staging
  * a temporary symlink in the same directory and calling renameat2().
@@ -382,7 +394,7 @@ int symlink_atomic(const char* target, const char* linkpath)
 	}
 	unlink(tmp);
 	if (symlink(target, tmp) < 0) return -1;
-	if (renameat2(AT_FDCWD, tmp, AT_FDCWD, linkpath, 0) < 0) {
+	if (bolt_renameat2(AT_FDCWD, tmp, AT_FDCWD, linkpath, 0) < 0) {
 		int saved = errno;
 		unlink(tmp);
 		errno = saved;

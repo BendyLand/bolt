@@ -928,10 +928,14 @@ static int persist_install_filter(
 	return 0;
 }
 
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1U << 1)
+#endif
+
 static int commit_slot_entry(const char* staged_entry, const char* final_ver_dir, bool slot_exists)
 {
 	if (!slot_exists) return rename(staged_entry, final_ver_dir);
-	if (renameat2(AT_FDCWD, staged_entry, AT_FDCWD, final_ver_dir, RENAME_EXCHANGE) == 0) {
+	if (bolt_renameat2(AT_FDCWD, staged_entry, AT_FDCWD, final_ver_dir, RENAME_EXCHANGE) == 0) {
 		rm_rf(staged_entry);
 		return 0;
 	}

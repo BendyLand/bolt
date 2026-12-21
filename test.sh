@@ -109,13 +109,27 @@ if "$BOLT" -r "$ROOT" "$WORK/disguised-shared-obj" 2>/dev/null; then
 	fail "disguised .so should have been rejected via ELF headers"
 fi
 
-echo "==> 4. Testing script ingestion & './list' subcommand disambiguation"
+echo "==> 4. Testing script ingestion, './list' subcommand disambiguation & 'bolt list' flags"
 (
 	cd "$WORK"
 	printf '#!/bin/sh\necho custom-list-script\n' > list
 	chmod 0644 list
-	# 'bolt list' must invoke the subcommand, NOT ingest ./list
-	"$BOLT" -r "$ROOT" list | grep -q "nvim" || fail "'bolt list' did not run subcommand"
+	# 'bolt list' must invoke the subcommand, NOT ingest ./list, and omit [bin: ...] by default
+	LIST_DEFAULT="$("$BOLT" -r "$ROOT" list)"
+	printf '%s\n' "$LIST_DEFAULT" | grep -q "nvim.*0.10.4, 0.11.0\*" || fail "'bolt list' missing nvim versions"
+	if printf '%s\n' "$LIST_DEFAULT" | grep -q "\[bin:"; then
+		fail "'bolt list' should not print [bin: ...] without -b/--bins/--verbose"
+	fi
+	LIST_SINGLE="$("$BOLT" -r "$ROOT" list nvim)"
+	if printf '%s\n' "$LIST_SINGLE" | grep -q "\[bin:"; then
+		fail "'bolt list nvim' should not print [bin: ...] by default"
+	fi
+	"$BOLT" -r "$ROOT" list -b | grep -q "nvim.*0.10.4, 0.11.0\*  \[bin: nvim\]" || fail "'bolt list -b' missing [bin: nvim]"
+	"$BOLT" -r "$ROOT" list --bins zig | grep -q "zig.*0.14.0\*  \[bin: zig\]" || fail "'bolt list --bins zig' missing [bin: zig]"
+	"$BOLT" -r "$ROOT" list --verbose nvim | grep -q "nvim.*0.10.4, 0.11.0\*  \[bin: nvim\]" || fail "'bolt list --verbose nvim' missing [bin: nvim]"
+	if "$BOLT" -r "$ROOT" export -b 2>/dev/null; then
+		fail "'-b' should be rejected outside 'bolt list'"
+	fi
 	# 'bolt ./list' must ingest the file
 	"$BOLT" -r "$ROOT" ./list -n mylist -v 1.0
 )

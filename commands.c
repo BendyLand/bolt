@@ -84,7 +84,7 @@ static void collect_owned_mans(const bolt_paths_t* paths, const char* pkg, strli
 	strlist_sort(mans);
 }
 
-int cmd_list(const bolt_paths_t* paths, const char* filter_pkg)
+int cmd_list(const bolt_paths_t* paths, const char* filter_pkg, bool show_bins)
 {
 	if (filter_pkg && !is_valid_token(filter_pkg)) {
 		fprintf(stderr, "bolt: invalid package name '%s'\n", filter_pkg);
@@ -122,24 +122,26 @@ int cmd_list(const bolt_paths_t* paths, const char* filter_pkg)
 		char active_ver[128] = {0};
 		bool has_active = (read_current_version(paths, pkg, active_ver, sizeof(active_ver)) == 0);
 		strlist_t vers;
-		strlist_t bins;
 		strlist_init(&vers);
-		strlist_init(&bins);
 		list_dir_tokens(pkg_dir, &vers);
-		collect_callable_bins(paths, pkg, &bins);
 		printf("%-18s ", pkg);
 		for (size_t v = 0; v < vers.count; v++) {
 			bool is_cur = has_active && strcmp(vers.items[v], active_ver) == 0;
 			printf("%s%s%s", v > 0 ? ", " : "", vers.items[v], is_cur ? "*" : "");
 		}
-		if (bins.count > 0) {
-			printf("  [bin:");
-			for (size_t b = 0; b < bins.count; b++) printf(" %s", bins.items[b]);
-			printf("]");
+		if (show_bins) {
+			strlist_t bins;
+			strlist_init(&bins);
+			collect_callable_bins(paths, pkg, &bins);
+			if (bins.count > 0) {
+				printf("  [bin:");
+				for (size_t b = 0; b < bins.count; b++) printf(" %s", bins.items[b]);
+				printf("]");
+			}
+			strlist_free(&bins);
 		}
 		printf("\n");
 		strlist_free(&vers);
-		strlist_free(&bins);
 	}
 	strlist_free(&pkgs);
 	return 0;

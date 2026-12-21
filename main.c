@@ -15,7 +15,7 @@ static void print_usage(FILE* out)
 		"  bolt [options] <target> [-n <name>] [-v <ver>] [--link] [-o <globs>] [-x <globs>] [-S]\n"
 		"  bolt [options] prefer [<pkg> [<bin>...]]\n"
 		"  bolt [options] filter <pkg> [-o <globs>] [-x <globs>] [-S|--no-shadow] [--reset]\n"
-		"  bolt [options] list [<pkg>]\n"
+		"  bolt [options] list [<pkg>] [-b|--bins|--verbose]\n"
 		"  bolt [options] export [<pkg>] [-a|--all] [-j|--json]\n"
 		"  bolt [options] use <pkg> <ver> [-f|--force]\n"
 		"  bolt [options] rm <pkg> [<ver>]\n"
@@ -35,6 +35,7 @@ static void print_usage(FILE* out)
 		"  -S, --no-shadow       Skip supplementary binaries that already exist elsewhere on $PATH\n"
 		"      --reset           Clear package binary filters and expose all package executables\n"
 		"  -f, --force           Overwrite existing version slot or claim colliding default aliases\n"
+		"  -b, --bins            Include exposed binaries in 'bolt list' (alias: --verbose)\n"
 		"  -a, --all             Include inactive installed versions in 'bolt export'\n"
 		"  -j, --json            Output structured JSON in 'bolt export'\n"
 		"  -d, --dry-run         Preview items and space reclaimable by 'bolt clean'\n"
@@ -77,6 +78,7 @@ int main(int argc, char** argv)
 	const char* root_override = NULL;
 	install_opts_t opts = {0};
 	export_opts_t exp_opts = {0};
+	bool list_bins = false;
 	bool dry_run = false;
 	strlist_t pos;
 	filter_init(&opts.filter);
@@ -161,6 +163,10 @@ int main(int argc, char** argv)
 			opts.force = true;
 			continue;
 		}
+		if (strcmp(a, "-b") == 0 || strcmp(a, "--bins") == 0 || strcmp(a, "--verbose") == 0) {
+			list_bins = true;
+			continue;
+		}
 		if (strcmp(a, "-a") == 0 || strcmp(a, "--all") == 0) {
 			exp_opts.all_versions = true;
 			continue;
@@ -194,6 +200,10 @@ int main(int argc, char** argv)
 	}
 	const char* first = pos.items[0];
 	bool is_target = should_route_as_target(first);
+	if (list_bins && (is_target || strcmp(first, "list") != 0)) {
+		fprintf(stderr, "bolt: -b/--bins/--verbose is only supported with 'bolt list'\n");
+		goto done;
+	}
 	if ((exp_opts.all_versions || exp_opts.json) && (is_target || strcmp(first, "export") != 0)) {
 		fprintf(stderr, "bolt: --all and --json are only supported with 'bolt export'\n");
 		goto done;
@@ -232,10 +242,10 @@ int main(int argc, char** argv)
 	}
 	if (strcmp(first, "list") == 0) {
 		if (pos.count > 2) {
-			fprintf(stderr, "usage: bolt list [<pkg>]\n");
+			fprintf(stderr, "usage: bolt list [<pkg>] [-b|--bins|--verbose]\n");
 			goto done;
 		}
-		exit_code = cmd_list(&paths, pos.count == 2 ? pos.items[1] : NULL) == 0 ? 0 : 1;
+		exit_code = cmd_list(&paths, pos.count == 2 ? pos.items[1] : NULL, list_bins) == 0 ? 0 : 1;
 		goto done;
 	}
 	if (strcmp(first, "export") == 0) {
